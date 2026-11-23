@@ -48,7 +48,7 @@ private slots:
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void TestPreviewReel::testClipLength()
 {
-  QCOMPARE(PreviewReelWorker::clipLengthMs(), 1666LL);
+  QCOMPARE(PreviewReelWorker::clipLengthMs(), 1500LL);
   QCOMPARE(PreviewReelWorker::maxClips(), 6);
 
   // The whole reel stays within the ten seconds it is meant to take.
@@ -62,7 +62,7 @@ void TestPreviewReel::testEvenSpreadOverTheItem()
 
   const QVector<PreviewReelWorker::Clip> clips = PreviewReelWorker::pickClips(duration, {});
 
-  // Six clips make the ten second reel.
+  // Six clips make the reel.
   QCOMPARE(clips.size(), 6);
 
   qint64 total = 0;
@@ -129,7 +129,7 @@ void TestPreviewReel::testShortItemGetsAShorterReel()
   const QVector<PreviewReelWorker::Clip> clips = PreviewReelWorker::pickClips(4000, {});
 
   QCOMPARE(clips.size(), 1);
-  QCOMPARE(clips.first().startMs, 1167LL);
+  QCOMPARE(clips.first().startMs, 1250LL);
   QVERIFY(clips.first().startMs + clips.first().lengthMs <= 4000);
 }
 

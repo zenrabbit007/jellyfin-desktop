@@ -11,10 +11,11 @@
 #include <mpv/client.h>
 
 namespace {
-// Six clips of 1.67s: the reel is ten seconds long at most, and every moment in
-// it is long enough to read as motion instead of as a still image. Fewer clips
-// also means fewer seeks, which is what a reel actually costs.
-constexpr qint64 kClipMs = 1666;
+// Six clips of 1.5s: the reel is nine seconds long, short enough for the ten
+// second budget but with every moment long enough to read as motion instead of
+// as a still image. Six clips also means six seeks, which is what a reel
+// actually costs.
+constexpr qint64 kClipMs = 1500;
 constexpr int kMaxClips = 6;
 
 // The reel is a few hundred pixels wide, so the source is downscaled before it
