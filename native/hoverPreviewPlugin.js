@@ -17,6 +17,11 @@ const LEAVE_GRACE_MS = 120;
 // The worker answers every request it receives; a lost answer must not leave a
 // card stuck on the loading bar.
 const REQUEST_TIMEOUT_MS = 90000;
+// A reel that is already being cut when the pointer leaves is worth finishing:
+// it lands in the cache, so the next hover of that card is instant instead of
+// cutting everything again from a cold start. A reel that needs longer than this
+// is given up on, so a slow item cannot keep the worker busy for good.
+const KEEP_CUTTING_MS = 4000;
 // The reel is appended to the video element piece by piece, and the pieces are
 // the ones the reel has to be played back as.
 const STREAM_MIME = 'video/webm; codecs="vp9"';
@@ -134,6 +139,7 @@ class hoverPreviewPlugin {
         this.streamPlayer = null;
         this.shownKey = null;
         this.pendingKey = null;
+        this.cancelTimer = undefined;
 
         this.dwellTimer = undefined;
         this.leaveTimer = undefined;
@@ -303,11 +309,25 @@ class hoverPreviewPlugin {
         this.armDwell();
     }
 
-    onInterrupt() {
+    onInterrupt(event) {
         this.hoverCard = null;
         this.cancelDwell();
         this.cancelLeave();
         this.hidePreview();
+
+        // Laying the page out again -- a lazily loaded image, a re-render, a
+        // scroll -- reports one of these while the pointer never left the card.
+        // Waiting for a physical move would mean the preview only comes back on
+        // the next hover, so the pointer is asked again once things settle.
+        const type = event?.type;
+        if (type !== 'scroll' && type !== 'wheel' && type !== 'viewshow') {
+            return;
+        }
+
+        this.leaveTimer = window.setTimeout(() => {
+            this.leaveTimer = undefined;
+            this.setHoverCard(this.cardAt(this.pointerX, this.pointerY));
+        }, LEAVE_GRACE_MS);
     }
 
     findCard(target) {
@@ -337,7 +357,15 @@ class hoverPreviewPlugin {
         }
 
         if (this.previewCard && this.previewCard !== card) {
-            this.hidePreview();
+            const sameItem = this.cardItem(this.previewCard)?.key === this.cardItem(card)?.key;
+            if (sameItem) {
+                // The web client replaced the element the preview hangs on: the
+                // reel being cut, or the video already playing, moves over
+                // instead of being dropped and asked for again.
+                this.adoptCard(card);
+            } else {
+                this.hidePreview();
+            }
         }
 
         this.lastMoveX = this.pointerX;
@@ -409,6 +437,15 @@ class hoverPreviewPlugin {
             return;
         }
 
+        if (this.pendingKey === item.key || this.shownKey === item.key) {
+            // Its reel is already being cut or already on screen. Only the
+            // element it hangs on can be behind, if the card was re-rendered.
+            if (this.video && this.previewCard && this.previewCard !== card) {
+                this.adoptCard(card);
+            }
+            return;
+        }
+
         const cached = this.cache.get(item.key);
         if (cached) {
             void this.playCached(card, item.key, cached);
@@ -424,16 +461,51 @@ class hoverPreviewPlugin {
             return;
         }
 
+        // The loading bar goes up before the item is read, so a slow answer from
+        // the server does not look like a preview that never started.
+        this.showLoading(card);
+
         const metadata = await this.itemMetadata(item.id);
-        if (card !== this.hoverCard) {
+
+        // Reading the item takes a round trip, and a card that is re-rendered
+        // while it is in flight is a different element of the same item. What
+        // matters is that the pointer is still over that item.
+        if (!this.hoveredCard(item.key)) {
             return;
         }
 
-        this.showLoading(card);
         this.requestReel(item.key, url, metadata);
     }
 
+    // The card the pointer is over, provided it still stands for itemKey. The
+    // hover state can be a moment behind -- a re-rendered card, the gap while a
+    // floating layer is being replaced -- so the pointer itself is asked when the
+    // element the plugin knows about does not answer.
+    hoveredCard(itemKey) {
+        if (this.hoverCard && this.cardItem(this.hoverCard)?.key === itemKey) {
+            return this.hoverCard;
+        }
+
+        const under = this.cardAt(this.pointerX, this.pointerY);
+        if (under && this.cardItem(under)?.key === itemKey) {
+            // Adopt it without arming the dwell again: the reel is already on its
+            // way for this item.
+            this.cancelDwell();
+            this.cancelLeave();
+            this.hoverCard = under;
+            return under;
+        }
+
+        return null;
+    }
+
     requestReel(cacheKey, url, info) {
+        if (cacheKey === this.pendingKey) {
+            return;
+        }
+
+        this.clearCancelTimer();
+
         const durationMs = info ? info.durationMs : 0;
         const chapters = info ? info.chapters : [];
         const height = info ? info.height || 0 : 0;
@@ -543,13 +615,15 @@ class hoverPreviewPlugin {
         // the next hover of this card can then be shown at once.
         const reel = last ? this.takeReel(cacheKey) : null;
 
-        // The pointer may have left while this piece was being cut.
-        const hovered = this.hoverCard ? this.cardItem(this.hoverCard) : null;
-        if (!hovered || hovered.key !== cacheKey || this.isPlaying()) {
+        // The pointer may have left while this piece was being cut, or the card
+        // under it may have been re-rendered. Only a card that stands for
+        // another item -- or playing video -- means the reel is not wanted.
+        const card = this.isPlaying() ? null : this.hoveredCard(cacheKey);
+        if (!card) {
             return;
         }
 
-        const player = this.streamPlayer || this.startStreaming(this.hoverCard, cacheKey);
+        const player = this.streamPlayer || this.startStreaming(card, cacheKey);
         if (bytes.length > 0) {
             this.appendChunk(player, bytes);
         }
@@ -874,6 +948,37 @@ class hoverPreviewPlugin {
         }
     }
 
+    // Moves the running preview onto a card element that replaced the one it was
+    // attached to.
+    adoptCard(card) {
+        const video = this.video;
+        const player = this.streamPlayer;
+        const loading = this.overlay?.classList.contains(LOADING_CLASS) === true;
+
+        // Forgetting the old overlay keeps it out of the way of the new one; the
+        // video moves over on its own, the empty shell is dropped below.
+        const previous = this.overlay;
+        this.overlay = null;
+        this.overlayCard = null;
+
+        const overlay = this.ensureOverlay(card);
+        overlay.classList.toggle(LOADING_CLASS, loading && !video);
+        overlay.classList.toggle(VISIBLE_CLASS, !loading || !!video);
+
+        if (video) {
+            overlay.appendChild(video);
+        }
+
+        if (previous && previous !== overlay) {
+            previous.remove();
+        }
+
+        this.previewCard = card;
+        if (player) {
+            player.card = card;
+        }
+    }
+
     ensureOverlay(card) {
         if (this.overlay && this.overlayCard === card && this.overlay.isConnected) {
             return this.overlay;
@@ -919,10 +1024,8 @@ class hoverPreviewPlugin {
         this.shownKey = null;
 
         if (this.pendingKey !== null) {
-            this.pendingKey = null;
-            this.pendingChunks = [];
             this.clearRequestTimer();
-            this.api?.previewReel?.cancel?.();
+            this.stopCuttingSoon();
         }
 
         this.stopWatchingPlayback();
@@ -1008,6 +1111,28 @@ class hoverPreviewPlugin {
         if (this.leaveTimer !== undefined) {
             window.clearTimeout(this.leaveTimer);
             this.leaveTimer = undefined;
+        }
+    }
+
+    // Lets the cut finish in the background. Its pieces keep arriving through
+    // onReelChunk, which keeps the reel once the last one is in.
+    stopCuttingSoon() {
+        if (this.cancelTimer !== undefined) {
+            return;
+        }
+
+        this.cancelTimer = window.setTimeout(() => {
+            this.cancelTimer = undefined;
+            this.pendingKey = null;
+            this.pendingChunks = [];
+            this.api?.previewReel?.cancel?.();
+        }, KEEP_CUTTING_MS);
+    }
+
+    clearCancelTimer() {
+        if (this.cancelTimer !== undefined) {
+            window.clearTimeout(this.cancelTimer);
+            this.cancelTimer = undefined;
         }
     }
 
