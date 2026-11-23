@@ -42,6 +42,7 @@ private slots:
   void testBuildsAReelFromTheStream();
   void testComponentDeliversReel();
   void testUsesTheMetadataTheClientAlreadyHas();
+  void testPrefixIsTheStartOfTheFullReel();
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -162,7 +163,7 @@ void TestPreviewReel::testBuildsAReelFromTheStream()
   QSignalSpy failedSpy(&worker, &PreviewReelWorker::failed);
 
   worker.setLatestRequest(1);
-  worker.generate(1, QStringLiteral("item|reel"), media, 0, {});
+  worker.generate(1, QStringLiteral("item|reel"), media, 0, {}, 0);
 
   QCOMPARE(failedSpy.count(), 0);
   QCOMPARE(readySpy.count(), 1);
@@ -185,7 +186,7 @@ void TestPreviewReel::testComponentDeliversReel()
   QSignalSpy readySpy(&component, &PreviewReelComponent::reelReady);
   QSignalSpy failedSpy(&component, &PreviewReelComponent::reelFailed);
 
-  component.requestReel(QStringLiteral("component|reel"), media, 0, {});
+  component.requestReel(QStringLiteral("component|reel"), media, 0, {}, 0);
 
   QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() > 0 || failedSpy.count() > 0, 60000);
   QCOMPARE(failedSpy.count(), 0);
@@ -194,6 +195,24 @@ void TestPreviewReel::testComponentDeliversReel()
   QCOMPARE(args.at(0).toString(), QStringLiteral("component|reel"));
   QCOMPARE(args.at(2).toInt(), 1);
   QVERIFY2(isWebM(args.at(1).toString()), "The reel is not a WebM file");
+}
+
+void TestPreviewReel::testPrefixIsTheStartOfTheFullReel()
+{
+  const qint64 duration = 40 * 60 * 1000;
+
+  const QVector<PreviewReelWorker::Clip> full = PreviewReelWorker::pickClips(duration, {});
+  const QVector<PreviewReelWorker::Clip> prefix = PreviewReelWorker::pickClips(duration, {}, 2);
+
+  // The short reel the client shows first has to be the beginning of the long
+  // one, otherwise swapping the two would jump to a different moment.
+  QCOMPARE(prefix.size(), 2);
+  QCOMPARE(prefix.at(0).startMs, full.at(0).startMs);
+  QCOMPARE(prefix.at(1).startMs, full.at(1).startMs);
+  QCOMPARE(prefix.at(1).lengthMs, full.at(1).lengthMs);
+
+  // A cap larger than the reel is not a problem.
+  QCOMPARE(PreviewReelWorker::pickClips(duration, {}, 99).size(), full.size());
 }
 
 void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
@@ -208,7 +227,7 @@ void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
   // The web client already read the item; the worker must not need the stream
   // to cut the reel from the ranges that duration and chapters produce.
   worker.setLatestRequest(1);
-  worker.generate(1, QStringLiteral("item|known"), media, 4000, {});
+  worker.generate(1, QStringLiteral("item|known"), media, 4000, {}, 0);
 
   QCOMPARE(failedSpy.count(), 0);
   QCOMPARE(readySpy.count(), 1);
@@ -217,7 +236,7 @@ void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
 
   // A duration the client got wrong cannot produce a reel.
   worker.setLatestRequest(2);
-  worker.generate(2, QStringLiteral("item|short"), media, 1000, {});
+  worker.generate(2, QStringLiteral("item|short"), media, 1000, {}, 0);
   QCOMPARE(failedSpy.count(), 1);
   QCOMPARE(failedSpy.at(0).at(0).toULongLong(), 2ULL);
 }

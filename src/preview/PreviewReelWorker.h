@@ -46,7 +46,12 @@ public:
   /// highlight: the clip is placed on the middle of each chapter, which lands
   /// on the content of a scene instead of its fade-in. Otherwise the ranges are
   /// spread evenly over the item, leaving out its very beginning and end.
-  static QVector<Clip> pickClips(qint64 durationMs, const QVector<qint64>& chapterStartsMs);
+  ///
+  /// limit > 0 caps the result at its first clips, which is what the client
+  /// asks for to get something on screen while the rest is still being cut.
+  /// The prefix is the same clips the uncapped call starts with.
+  static QVector<Clip> pickClips(qint64 durationMs, const QVector<qint64>& chapterStartsMs,
+                                 int limit = 0);
 
   static qint64 clipLengthMs();
   static int maxClips();
@@ -60,7 +65,7 @@ public Q_SLOTS:
   /// the item. When the duration is missing the worker opens the stream once to
   /// read them itself, which is slower but always works.
   void generate(quint64 id, const QString& cacheKey, const QString& url, qint64 durationMs,
-                const QVariantList& chapterStartsMs);
+                const QVariantList& chapterStartsMs, int maxClips);
   void shutdown();
 
 Q_SIGNALS:

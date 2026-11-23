@@ -72,7 +72,8 @@ void PreviewReelComponent::ensureWorker()
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void PreviewReelComponent::requestReel(const QString& cacheKey, const QString& url,
-                                       qint64 durationMs, const QVariantList& chapterStartsMs)
+                                       qint64 durationMs, const QVariantList& chapterStartsMs,
+                                       int maxClips)
 {
   if (cacheKey.isEmpty() || url.isEmpty())
     return;
@@ -91,7 +92,8 @@ void PreviewReelComponent::requestReel(const QString& cacheKey, const QString& u
                             Q_ARG(QString, cacheKey),
                             Q_ARG(QString, url),
                             Q_ARG(qint64, durationMs),
-                            Q_ARG(QVariantList, chapterStartsMs));
+                            Q_ARG(QVariantList, chapterStartsMs),
+                            Q_ARG(int, maxClips));
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

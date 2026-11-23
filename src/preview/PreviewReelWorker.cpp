@@ -61,7 +61,8 @@ int PreviewReelWorker::maxClips()
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
-                                                              const QVector<qint64>& chapterStartsMs)
+                                                              const QVector<qint64>& chapterStartsMs,
+                                                              int limit)
 {
   QVector<Clip> clips;
 
@@ -119,6 +120,9 @@ QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
 
     clips.append(Clip{ start, kClipMs });
   }
+
+  if (limit > 0 && clips.size() > limit)
+    clips.resize(limit);
 
   return clips;
 }
@@ -336,7 +340,8 @@ bool PreviewReelWorker::readMediaInfo(quint64 id, const QString& url, MediaInfo&
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QString& url,
-                                 qint64 durationMs, const QVariantList& chapterStartsMs)
+                                 qint64 durationMs, const QVariantList& chapterStartsMs,
+                                 int maxClips)
 {
   if (isCancelled(id))
     return;
@@ -362,7 +367,7 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
     return;
   }
 
-  const QVector<Clip> clips = pickClips(info.durationMs, info.chapterStartsMs);
+  const QVector<Clip> clips = pickClips(info.durationMs, info.chapterStartsMs, maxClips);
   if (clips.isEmpty()) {
     emit failed(id, cacheKey, tr("The video is too short for a highlight preview"));
     return;

@@ -36,8 +36,11 @@ public:
   /// durationMs (0 if unknown) and the chapter positions let the worker skip
   /// reading them from the stream, which is the slower half of a reel. The web
   /// client has both in the item it already loaded for the card.
+  ///
+  /// maxClips > 0 builds only that many clips of the reel; the client asks for
+  /// a short one first so something is on screen quickly, then for all of them.
   Q_INVOKABLE void requestReel(const QString& cacheKey, const QString& url, qint64 durationMs,
-                               const QVariantList& chapterStartsMs);
+                               const QVariantList& chapterStartsMs, int maxClips);
 
   /// Drops the request that is being built, for example because the pointer
   /// left the card. A late answer for it is never delivered.

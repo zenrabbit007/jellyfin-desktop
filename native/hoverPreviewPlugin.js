@@ -15,6 +15,11 @@ const LEAVE_GRACE_MS = 120;
 // The worker answers every request it receives; a lost answer must not leave a
 // card stuck on the loading bar.
 const REQUEST_TIMEOUT_MS = 90000;
+// The first request only cuts the opening clips of the reel. Two of them are
+// three seconds of video that arrive in a fraction of the time the whole reel
+// needs, which is what makes a heavy file feel responsive: the short reel is
+// shown and looped while the rest is still being cut.
+const PREFIX_CLIPS = 2;
 // Reels are a few hundred KB; a handful of them is enough to make the grid feel
 // instant without holding the session's worth of video in memory.
 const CACHE_LIMIT = 8;
@@ -109,6 +114,14 @@ class hoverPreviewPlugin {
         this.api = null;
         // itemKey -> object URL of the reel that was built for it.
         this.cache = new Map();
+        // itemKey -> object URL of the opening clips, shown while the whole
+        // reel is still being cut.
+        this.partials = new Map();
+        // What the request in flight was asked for, so its answer can be told
+        // apart from a partial one.
+        this.pendingClips = 0;
+        this.pendingRequest = null;
+        this.pendingBackground = false;
         // itemId -> promise of {durationMs, chapters}; the card already knows
         // the item, so the reel does not have to read it off the stream.
         this.infoCache = new Map();
@@ -122,6 +135,7 @@ class hoverPreviewPlugin {
         this.overlayCard = null;
         this.video = null;
         this.shownKey = null;
+        this.shownSrc = null;
         this.pendingKey = null;
 
         this.dwellTimer = undefined;
@@ -386,21 +400,48 @@ class hoverPreviewPlugin {
             return;
         }
 
-        this.debug('Hover Preview: requesting a reel for ' + item.key);
-        this.clearRequestTimer();
-        this.pendingKey = item.key;
+        const partial = this.partials.get(item.key);
+        if (partial) {
+            // The opening clips are already here; the rest follows behind them.
+            this.showPreview(card, partial);
+            this.requestReel(item.key, url, metadata, 0, true);
+            return;
+        }
+
         this.showLoading(card);
-        this.watchPlayback();
+        this.requestReel(item.key, url, metadata, PREFIX_CLIPS, false);
+    }
+
+    // background is true for the request that extends the preview that is
+    // already playing: it must not bring the loading bar back, and a timeout
+    // must not take the short reel down with it.
+    requestReel(cacheKey, url, info, maxClips, background) {
+        const durationMs = info ? info.durationMs : 0;
+        const chapters = info ? info.chapters : [];
+
+        this.debug('Hover Preview: requesting ' + (maxClips > 0 ? maxClips + ' clips' : 'the reel')
+            + ' for ' + cacheKey);
+
+        this.clearRequestTimer();
+        this.pendingKey = cacheKey;
+        this.pendingClips = maxClips;
+        this.pendingBackground = background;
+        this.pendingRequest = { url, durationMs, chapters };
 
         this.requestStartedAt = window.performance?.now?.() ?? 0;
         this.requestTimer = window.setTimeout(() => {
             this.requestTimer = undefined;
+            const wasBackground = this.pendingBackground;
             this.pendingKey = null;
-            this.hidePreview();
+            this.pendingClips = 0;
+            this.pendingRequest = null;
+            if (!wasBackground) {
+                this.hidePreview();
+            }
         }, REQUEST_TIMEOUT_MS);
 
-        this.api.previewReel.requestReel(item.key, url, metadata ? metadata.durationMs : 0,
-            metadata ? metadata.chapters : []);
+        this.watchPlayback();
+        this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, maxClips);
     }
 
     // The item the card stands for, already fetched by the web client for the
@@ -459,7 +500,13 @@ class hoverPreviewPlugin {
             return;
         }
 
+        const requested = this.pendingClips;
+        const request = this.pendingRequest;
+
         this.pendingKey = null;
+        this.pendingClips = 0;
+        this.pendingBackground = false;
+        this.pendingRequest = null;
         this.clearRequestTimer();
 
         let url;
@@ -473,14 +520,34 @@ class hoverPreviewPlugin {
             return;
         }
 
-        this.store(cacheKey, url);
-        this.debug('Hover Preview: reel for ' + cacheKey + ' with ' + clipCount + ' clips after '
-            + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms');
+        const elapsed = Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt);
+        this.debug('Hover Preview: ' + clipCount + ' clips for ' + cacheKey + ' after ' + elapsed + ' ms');
 
         // The pointer may have moved on while the reel was being built.
         const hovered = this.hoverCard ? this.cardItem(this.hoverCard) : null;
-        if (hovered && hovered.key === cacheKey && !this.isPlaying()) {
-            this.showPreview(this.hoverCard, url);
+        const stillThere = hovered && hovered.key === cacheKey && !this.isPlaying();
+
+        if (requested > 0 && clipCount >= requested) {
+            // Capped at what was asked for, so the item has more to give. Show
+            // it and let the rest of the reel follow.
+            this.storePartial(cacheKey, url);
+
+            if (stillThere) {
+                this.showPreview(this.hoverCard, url);
+                this.requestReel(cacheKey, request.url, request, 0, true);
+            }
+            return;
+        }
+
+        this.store(cacheKey, url);
+        this.dropPartial(cacheKey);
+
+        if (stillThere) {
+            if (this.previewCard && this.shownKey === cacheKey && this.video) {
+                this.swapVideo(url);
+            } else {
+                this.showPreview(this.hoverCard, url);
+            }
         } else if (this.previewCard) {
             this.hidePreview();
         }
@@ -497,6 +564,92 @@ class hoverPreviewPlugin {
         console.warn('Hover Preview: could not build a reel for ' + cacheKey + ' after '
             + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms: ' + reason);
         this.hidePreview();
+    }
+
+    storePartial(cacheKey, url) {
+        const previous = this.partials.get(cacheKey);
+        this.partials.set(cacheKey, url);
+
+        if (previous && previous !== url && previous !== this.shownSrc) {
+            URL.revokeObjectURL(previous);
+        }
+
+        while (this.partials.size > CACHE_LIMIT) {
+            const oldest = this.partials.keys().next().value;
+            const evicted = this.partials.get(oldest);
+            this.partials.delete(oldest);
+            if (evicted !== this.shownSrc) {
+                URL.revokeObjectURL(evicted);
+            }
+        }
+    }
+
+    dropPartial(cacheKey) {
+        const url = this.partials.get(cacheKey);
+        this.partials.delete(cacheKey);
+
+        // The element that was playing it may still be fading out.
+        if (url && url !== this.shownSrc) {
+            window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+        }
+    }
+
+    // Replace the reel that is playing with the complete one. Both start with
+    // the same clips, so the new file is seeked to the position the short one
+    // had reached and faded in, which keeps the picture continuous.
+    swapVideo(url) {
+        const overlay = this.overlay;
+        const previous = this.video;
+        if (!overlay || !previous) {
+            return;
+        }
+
+        const at = previous.currentTime || 0;
+
+        const next = document.createElement('video');
+        next.muted = true;
+        next.loop = true;
+        next.playsInline = true;
+        next.autoplay = true;
+        next.setAttribute('muted', '');
+        next.setAttribute('playsinline', '');
+        next.preload = 'auto';
+        next.src = url;
+        next.style.position = 'absolute';
+        next.style.top = '0';
+        next.style.left = '0';
+        next.style.opacity = '0';
+        next.style.transition = 'opacity 200ms ease-out';
+        overlay.appendChild(next);
+
+        const reveal = () => {
+            if (!next.isConnected) {
+                return;
+            }
+            if (Number.isFinite(next.duration) && next.duration > 0) {
+                next.currentTime = at % next.duration;
+            }
+            const play = next.play();
+            if (play && typeof play.catch === 'function') {
+                play.catch(() => {});
+            }
+            next.style.opacity = '1';
+            previous.style.transition = 'opacity 200ms ease-out';
+            previous.style.opacity = '0';
+            window.setTimeout(() => {
+                previous.pause();
+                previous.remove();
+            }, 260);
+        };
+
+        if (next.readyState >= 2) {
+            reveal();
+        } else {
+            next.addEventListener('canplay', reveal, { once: true });
+        }
+
+        this.video = next;
+        this.shownSrc = url;
     }
 
     store(cacheKey, url) {
@@ -576,6 +729,7 @@ class hoverPreviewPlugin {
         this.video = video;
         this.previewCard = card;
         this.shownKey = this.cardItem(card)?.key ?? null;
+        this.shownSrc = url;
         this.watchPlayback();
 
         const reveal = () => overlay.classList.add(VISIBLE_CLASS);
@@ -599,9 +753,13 @@ class hoverPreviewPlugin {
         this.removeOverlay();
         this.previewCard = null;
         this.shownKey = null;
+        this.shownSrc = null;
 
         if (this.pendingKey !== null) {
             this.pendingKey = null;
+            this.pendingClips = 0;
+            this.pendingBackground = false;
+            this.pendingRequest = null;
             this.clearRequestTimer();
             this.api?.previewReel?.cancel?.();
         }
