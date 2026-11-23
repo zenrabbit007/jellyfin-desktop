@@ -4,7 +4,11 @@
 // -- ten 1.5s ranges spread over the whole video -- so nothing has to be
 // generated on the server ahead of time. The finished WebM is kept as a blob
 // URL, which makes going back to a card of this session instant.
-const DWELL_MS = 700;
+// The reel takes a moment to cut, so the wait for the pointer to settle is
+// kept short: it only has to be long enough to be past a sweep over a card.
+const DWELL_MS = 300;
+// Sub-pixel jitter does not mean the pointer is moving.
+const MOVING_PX = 6;
 // Crossing the small gap between two cards must not tear the preview down and
 // rebuild it: the leave is only real once the pointer has stopped moving out.
 const LEAVE_GRACE_MS = 120;
@@ -105,6 +109,9 @@ class hoverPreviewPlugin {
         this.api = null;
         // itemKey -> object URL of the reel that was built for it.
         this.cache = new Map();
+        // itemId -> promise of {durationMs, chapters}; the card already knows
+        // the item, so the reel does not have to read it off the stream.
+        this.infoCache = new Map();
         this.failed = new Set();
 
         this.hoverCard = null;
@@ -119,11 +126,14 @@ class hoverPreviewPlugin {
 
         this.dwellTimer = undefined;
         this.leaveTimer = undefined;
+        this.lastMoveX = 0;
+        this.lastMoveY = 0;
         this.requestTimer = undefined;
         this.playbackTimer = undefined;
 
         this.onPointerOver = this.onPointerOver.bind(this);
         this.onPointerOut = this.onPointerOut.bind(this);
+        this.onPointerMove = this.onPointerMove.bind(this);
         this.onInterrupt = this.onInterrupt.bind(this);
 
         void this.init();
@@ -158,6 +168,7 @@ class hoverPreviewPlugin {
 
         document.addEventListener('pointerover', this.onPointerOver, true);
         document.addEventListener('pointerout', this.onPointerOut, true);
+        document.addEventListener('pointermove', this.onPointerMove, true);
         document.addEventListener('pointerdown', this.onInterrupt, true);
         document.addEventListener('wheel', this.onInterrupt, { capture: true, passive: true });
         document.addEventListener('scroll', this.onInterrupt, { capture: true, passive: true });
@@ -231,6 +242,24 @@ class hoverPreviewPlugin {
         }
     }
 
+    onPointerMove(event) {
+        this.trackPointer(event);
+
+        // Still moving over the card: the dwell starts once the pointer rests.
+        if (this.dwellTimer === undefined) {
+            return;
+        }
+
+        if (Math.abs(event.clientX - this.lastMoveX) < MOVING_PX
+            && Math.abs(event.clientY - this.lastMoveY) < MOVING_PX) {
+            return;
+        }
+
+        this.lastMoveX = event.clientX;
+        this.lastMoveY = event.clientY;
+        this.armDwell();
+    }
+
     onInterrupt() {
         this.hoverCard = null;
         this.cancelDwell();
@@ -268,6 +297,15 @@ class hoverPreviewPlugin {
             this.hidePreview();
         }
 
+        this.lastMoveX = this.pointerX;
+        this.lastMoveY = this.pointerY;
+        this.armDwell();
+    }
+
+    armDwell() {
+        this.cancelDwell();
+
+        const card = this.hoverCard;
         this.dwellTimer = window.setTimeout(() => {
             this.dwellTimer = undefined;
             void this.startPreview(card);
@@ -343,19 +381,77 @@ class hoverPreviewPlugin {
             return;
         }
 
+        const metadata = await this.itemMetadata(item.id);
+        if (card !== this.hoverCard) {
+            return;
+        }
+
         this.debug('Hover Preview: requesting a reel for ' + item.key);
         this.clearRequestTimer();
         this.pendingKey = item.key;
         this.showLoading(card);
         this.watchPlayback();
 
+        this.requestStartedAt = window.performance?.now?.() ?? 0;
         this.requestTimer = window.setTimeout(() => {
             this.requestTimer = undefined;
             this.pendingKey = null;
             this.hidePreview();
         }, REQUEST_TIMEOUT_MS);
 
-        this.api.previewReel.requestReel(item.key, url);
+        this.api.previewReel.requestReel(item.key, url, metadata ? metadata.durationMs : 0,
+            metadata ? metadata.chapters : []);
+    }
+
+    // The item the card stands for, already fetched by the web client for the
+    // grid. Chapters make the reel land on the content of a scene instead of
+    // on the fade-in at its edge.
+    itemMetadata(itemId) {
+        if (this.infoCache.has(itemId)) {
+            return this.infoCache.get(itemId);
+        }
+
+        const promise = this.fetchItemMetadata(itemId);
+        this.infoCache.set(itemId, promise);
+
+        if (this.infoCache.size > 64) {
+            this.infoCache.delete(this.infoCache.keys().next().value);
+        }
+
+        return promise;
+    }
+
+    async fetchItemMetadata(itemId) {
+        const api = window.ApiClient;
+        const userId = api?.getCurrentUserId?.();
+        if (!api?.getUrl || !userId) {
+            return null;
+        }
+
+        const token = typeof api.accessToken === 'function' ? api.accessToken() : api.accessToken;
+        const headers = token ? { 'X-Emby-Token': token } : {};
+
+        try {
+            const response = await fetch(api.getUrl('Users/' + userId + '/Items/' + itemId,
+                { Fields: 'Chapters' }), { headers, credentials: 'same-origin' });
+            if (!response?.ok) {
+                return null;
+            }
+
+            const item = await response.json();
+            const ticks = item?.RunTimeTicks || 0;
+            if (!ticks) {
+                return null;
+            }
+
+            const chapters = Array.isArray(item.Chapters)
+                ? item.Chapters.map((chapter) => Math.round((chapter?.StartPositionTicks || 0) / 10000))
+                : [];
+
+            return { durationMs: Math.round(ticks / 10000), chapters };
+        } catch (error) {
+            return null;
+        }
     }
 
     onReelReady(cacheKey, data, clipCount) {
@@ -378,7 +474,8 @@ class hoverPreviewPlugin {
         }
 
         this.store(cacheKey, url);
-        this.debug('Hover Preview: reel for ' + cacheKey + ' with ' + clipCount + ' clips');
+        this.debug('Hover Preview: reel for ' + cacheKey + ' with ' + clipCount + ' clips after '
+            + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms');
 
         // The pointer may have moved on while the reel was being built.
         const hovered = this.hoverCard ? this.cardItem(this.hoverCard) : null;
@@ -397,7 +494,8 @@ class hoverPreviewPlugin {
         this.pendingKey = null;
         this.clearRequestTimer();
         this.failed.add(cacheKey);
-        console.warn('Hover Preview: could not build a reel for ' + cacheKey + ': ' + reason);
+        console.warn('Hover Preview: could not build a reel for ' + cacheKey + ' after '
+            + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms: ' + reason);
         this.hidePreview();
     }
 

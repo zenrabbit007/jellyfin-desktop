@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QObject>
 #include <QString>
+#include <QVariantList>
 #include <QVector>
 
 #include <atomic>
@@ -55,7 +56,11 @@ public:
   void requestShutdown();
 
 public Q_SLOTS:
-  void generate(quint64 id, const QString& cacheKey, const QString& url);
+  /// durationMs and chapterStartsMs are what the web client already knows about
+  /// the item. When the duration is missing the worker opens the stream once to
+  /// read them itself, which is slower but always works.
+  void generate(quint64 id, const QString& cacheKey, const QString& url, qint64 durationMs,
+                const QVariantList& chapterStartsMs);
   void shutdown();
 
 Q_SIGNALS:

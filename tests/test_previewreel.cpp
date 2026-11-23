@@ -41,6 +41,7 @@ private slots:
   void testClipsDoNotOverlap();
   void testBuildsAReelFromTheStream();
   void testComponentDeliversReel();
+  void testUsesTheMetadataTheClientAlreadyHas();
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -161,7 +162,7 @@ void TestPreviewReel::testBuildsAReelFromTheStream()
   QSignalSpy failedSpy(&worker, &PreviewReelWorker::failed);
 
   worker.setLatestRequest(1);
-  worker.generate(1, QStringLiteral("item|reel"), media);
+  worker.generate(1, QStringLiteral("item|reel"), media, 0, {});
 
   QCOMPARE(failedSpy.count(), 0);
   QCOMPARE(readySpy.count(), 1);
@@ -184,7 +185,7 @@ void TestPreviewReel::testComponentDeliversReel()
   QSignalSpy readySpy(&component, &PreviewReelComponent::reelReady);
   QSignalSpy failedSpy(&component, &PreviewReelComponent::reelFailed);
 
-  component.requestReel(QStringLiteral("component|reel"), media);
+  component.requestReel(QStringLiteral("component|reel"), media, 0, {});
 
   QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() > 0 || failedSpy.count() > 0, 60000);
   QCOMPARE(failedSpy.count(), 0);
@@ -193,6 +194,32 @@ void TestPreviewReel::testComponentDeliversReel()
   QCOMPARE(args.at(0).toString(), QStringLiteral("component|reel"));
   QCOMPARE(args.at(2).toInt(), 1);
   QVERIFY2(isWebM(args.at(1).toString()), "The reel is not a WebM file");
+}
+
+void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
+{
+  const QString media = QFINDTESTDATA("data/trickplay.mp4");
+  QVERIFY2(!media.isEmpty(), "Test video not found");
+
+  PreviewReelWorker worker(false, QString(), QString());
+  QSignalSpy readySpy(&worker, &PreviewReelWorker::ready);
+  QSignalSpy failedSpy(&worker, &PreviewReelWorker::failed);
+
+  // The web client already read the item; the worker must not need the stream
+  // to cut the reel from the ranges that duration and chapters produce.
+  worker.setLatestRequest(1);
+  worker.generate(1, QStringLiteral("item|known"), media, 4000, {});
+
+  QCOMPARE(failedSpy.count(), 0);
+  QCOMPARE(readySpy.count(), 1);
+  QCOMPARE(readySpy.at(0).at(3).toInt(), 1);
+  QVERIFY2(isWebM(readySpy.at(0).at(2).toString()), "The reel is not a WebM file");
+
+  // A duration the client got wrong cannot produce a reel.
+  worker.setLatestRequest(2);
+  worker.generate(2, QStringLiteral("item|short"), media, 1000, {});
+  QCOMPARE(failedSpy.count(), 1);
+  QCOMPARE(failedSpy.at(0).at(0).toULongLong(), 2ULL);
 }
 
 QTEST_GUILESS_MAIN(TestPreviewReel)

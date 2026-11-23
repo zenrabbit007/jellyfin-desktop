@@ -325,19 +325,38 @@ bool PreviewReelWorker::readMediaInfo(quint64 id, const QString& url, MediaInfo&
   }
 
   mpv_terminate_destroy(mpv);
+
+  if (m_logTimings) {
+    qDebug() << "Highlight preview: read" << info.durationMs << "ms of media and"
+             << info.chapterStartsMs.size() << "chapters in" << timer.elapsed() << "ms";
+  }
+
   return true;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QString& url)
+void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QString& url,
+                                 qint64 durationMs, const QVariantList& chapterStartsMs)
 {
   if (isCancelled(id))
     return;
 
+  QElapsedTimer request;
+  request.start();
   QString error;
 
   MediaInfo info;
-  if (!readMediaInfo(id, url, info, error)) {
+  if (durationMs > 0) {
+    // The web client already read the item: opening the stream again just to
+    // learn what it is telling us would only add a round trip.
+    info.durationMs = durationMs;
+    for (const QVariant& value : chapterStartsMs) {
+      bool ok = false;
+      const qint64 start = value.toLongLong(&ok);
+      if (ok)
+        info.chapterStartsMs.append(start);
+    }
+  } else if (!readMediaInfo(id, url, info, error)) {
     if (!isCancelled(id))
       emit failed(id, cacheKey, error);
     return;
@@ -359,6 +378,9 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
     emit failed(id, cacheKey, error.isEmpty() ? tr("Could not build the highlight preview") : error);
     return;
   }
+
+  if (m_logTimings)
+    qDebug() << "Highlight preview: request took" << request.elapsed() << "ms in total";
 
   emit ready(id, cacheKey, QString::fromLatin1(data.toBase64()), clips.size());
 }

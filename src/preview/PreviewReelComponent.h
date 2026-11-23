@@ -2,6 +2,7 @@
 #define PREVIEWREELCOMPONENT_H
 
 #include <QObject>
+#include <QVariantList>
 
 #include "core/ComponentManager.h"
 
@@ -30,9 +31,13 @@ public:
 
   /// Asks for a silent highlight reel of url, delivered through reelReady() or
   /// reelFailed(). cacheKey identifies the request; the caller only gets an
-  /// answer for the request it asked for last. The worker reads the item's own
-  /// duration and chapters, so it needs nothing but the stream URL.
-  Q_INVOKABLE void requestReel(const QString& cacheKey, const QString& url);
+  /// answer for the request it asked for last.
+  ///
+  /// durationMs (0 if unknown) and the chapter positions let the worker skip
+  /// reading them from the stream, which is the slower half of a reel. The web
+  /// client has both in the item it already loaded for the card.
+  Q_INVOKABLE void requestReel(const QString& cacheKey, const QString& url, qint64 durationMs,
+                               const QVariantList& chapterStartsMs);
 
   /// Drops the request that is being built, for example because the pointer
   /// left the card. A late answer for it is never delivered.
