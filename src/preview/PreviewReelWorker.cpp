@@ -11,10 +11,11 @@
 #include <mpv/client.h>
 
 namespace {
-// Ten clips of 1.5s: the reel is 15s long, and every moment in it is long
-// enough to read as motion instead of as a still image.
-constexpr qint64 kClipMs = 1500;
-constexpr int kMaxClips = 10;
+// Six clips of 1.67s: the reel is ten seconds long at most, and every moment in
+// it is long enough to read as motion instead of as a still image. Fewer clips
+// also means fewer seeks, which is what a reel actually costs.
+constexpr qint64 kClipMs = 1666;
+constexpr int kMaxClips = 6;
 
 // The reel is a few hundred pixels wide, so the source is downscaled before it
 // reaches the encoder. "area" is a box filter: the cheapest sensible downscale,

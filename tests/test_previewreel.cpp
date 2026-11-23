@@ -48,8 +48,11 @@ private slots:
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void TestPreviewReel::testClipLength()
 {
-  QCOMPARE(PreviewReelWorker::clipLengthMs(), 1500LL);
-  QCOMPARE(PreviewReelWorker::maxClips(), 10);
+  QCOMPARE(PreviewReelWorker::clipLengthMs(), 1666LL);
+  QCOMPARE(PreviewReelWorker::maxClips(), 6);
+
+  // The whole reel stays within the ten seconds it is meant to take.
+  QVERIFY(PreviewReelWorker::clipLengthMs() * PreviewReelWorker::maxClips() <= 10000);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -59,15 +62,16 @@ void TestPreviewReel::testEvenSpreadOverTheItem()
 
   const QVector<PreviewReelWorker::Clip> clips = PreviewReelWorker::pickClips(duration, {});
 
-  // Ten clips of 1.5s make the 15s reel.
-  QCOMPARE(clips.size(), 10);
+  // Six clips make the ten second reel.
+  QCOMPARE(clips.size(), 6);
 
   qint64 total = 0;
   for (const PreviewReelWorker::Clip& clip : clips) {
     QCOMPARE(clip.lengthMs, PreviewReelWorker::clipLengthMs());
     total += clip.lengthMs;
   }
-  QCOMPARE(total, 15000LL);
+  QCOMPARE(total, 6 * PreviewReelWorker::clipLengthMs());
+  QVERIFY2(total <= 10000, "The reel is longer than ten seconds");
 
   // Studio logos and credits are left out.
   const qint64 margin = duration / 20;
@@ -82,7 +86,7 @@ void TestPreviewReel::testGapsStayEven()
 
   const QVector<PreviewReelWorker::Clip> clips = PreviewReelWorker::pickClips(duration, {});
 
-  QCOMPARE(clips.size(), 10);
+  QCOMPARE(clips.size(), 6);
 
   qint64 smallest = std::numeric_limits<qint64>::max();
   qint64 largest = 0;
@@ -105,12 +109,12 @@ void TestPreviewReel::testChaptersPlaceTheClipsOnTheirContent()
   const QVector<PreviewReelWorker::Clip> clips =
     PreviewReelWorker::pickClips(duration, chapterStarts(chapterLength, duration));
 
-  QCOMPARE(clips.size(), 10);
+  QCOMPARE(clips.size(), 6);
 
   // Each clip sits on the middle of a chapter, away from the fade at its edges.
   for (int index = 0; index < clips.size(); ++index) {
-    // Two dozen chapters, ten clips: an even sample of the chapters.
-    const qint64 chapterStart = chapterLength * (index * 24 / 10);
+    // Two dozen chapters, six clips: an even sample of the chapters.
+    const qint64 chapterStart = chapterLength * (index * 24 / 6);
     const qint64 middle = chapterStart + chapterLength / 2;
     const qint64 distance = qAbs(clips.at(index).startMs + PreviewReelWorker::clipLengthMs() / 2
                                  - middle);
@@ -125,7 +129,7 @@ void TestPreviewReel::testShortItemGetsAShorterReel()
   const QVector<PreviewReelWorker::Clip> clips = PreviewReelWorker::pickClips(4000, {});
 
   QCOMPARE(clips.size(), 1);
-  QCOMPARE(clips.first().startMs, 1250LL);
+  QCOMPARE(clips.first().startMs, 1167LL);
   QVERIFY(clips.first().startMs + clips.first().lengthMs <= 4000);
 }
 
@@ -140,12 +144,14 @@ void TestPreviewReel::testTooShortForAPreview()
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void TestPreviewReel::testClipsDoNotOverlap()
 {
-  // Chapters one second apart cannot all be shown: the reel never repeats a
-  // range to fill itself up.
+  // Chapters of a short item sit closer together than one clip: the reel drops
+  // them instead of repeating a range to fill itself up.
   const QVector<PreviewReelWorker::Clip> clips =
-    PreviewReelWorker::pickClips(30 * 1000, chapterStarts(1000, 30 * 1000));
+    PreviewReelWorker::pickClips(12 * 1000, chapterStarts(1000, 12 * 1000));
 
-  QVERIFY(clips.size() < PreviewReelWorker::maxClips());
+  QVERIFY(clips.size() > 0);
+  QVERIFY2(clips.size() < PreviewReelWorker::maxClips(),
+           "Every chapter produced a clip, so overlapping ranges were kept");
   for (int index = 1; index < clips.size(); ++index) {
     QVERIFY(clips.at(index).startMs
             >= clips.at(index - 1).startMs + PreviewReelWorker::clipLengthMs());

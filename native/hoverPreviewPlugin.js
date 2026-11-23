@@ -15,8 +15,8 @@ const LEAVE_GRACE_MS = 120;
 // The worker answers every request it receives; a lost answer must not leave a
 // card stuck on the loading bar.
 const REQUEST_TIMEOUT_MS = 90000;
-// The first request only cuts the opening clips of the reel. Two of them are
-// three seconds of video that arrive in a fraction of the time the whole reel
+// The first request only cuts the opening clips of the reel. Two of them are a
+// few seconds of video that arrive in a fraction of the time the whole reel
 // needs, which is what makes a heavy file feel responsive: the short reel is
 // shown and looped while the rest is still being cut.
 const PREFIX_CLIPS = 2;
