@@ -208,13 +208,14 @@ void TestPreviewReel::testPrefixIsTheStartOfTheFullReel()
   const qint64 duration = 40 * 60 * 1000;
 
   const QVector<PreviewReelWorker::Clip> full = PreviewReelWorker::pickClips(duration, {});
-  const QVector<PreviewReelWorker::Clip> prefix = PreviewReelWorker::pickClips(duration, {}, 1);
+  const QVector<PreviewReelWorker::Clip> prefix = PreviewReelWorker::pickClips(duration, {}, 2);
 
   // The short reel the client shows first has to be the beginning of the long
   // one, otherwise swapping the two would jump to a different moment.
-  QCOMPARE(prefix.size(), 1);
+  QCOMPARE(prefix.size(), 2);
   QCOMPARE(prefix.at(0).startMs, full.at(0).startMs);
-  QCOMPARE(prefix.at(0).lengthMs, full.at(0).lengthMs);
+  QCOMPARE(prefix.at(1).startMs, full.at(1).startMs);
+  QCOMPARE(prefix.at(1).lengthMs, full.at(1).lengthMs);
 
   // A cap larger than the reel is not a problem.
   QCOMPARE(PreviewReelWorker::pickClips(duration, {}, 99).size(), full.size());
