@@ -418,6 +418,8 @@ class hoverPreviewPlugin {
     requestReel(cacheKey, url, info, maxClips, background) {
         const durationMs = info ? info.durationMs : 0;
         const chapters = info ? info.chapters : [];
+        const height = info ? info.height || 0 : 0;
+        const bitrate = info ? info.bitrate || 0 : 0;
 
         this.debug('Hover Preview: requesting ' + (maxClips > 0 ? maxClips + ' clips' : 'the reel')
             + ' for ' + cacheKey);
@@ -426,7 +428,7 @@ class hoverPreviewPlugin {
         this.pendingKey = cacheKey;
         this.pendingClips = maxClips;
         this.pendingBackground = background;
-        this.pendingRequest = { url, durationMs, chapters };
+        this.pendingRequest = { url, durationMs, chapters, height, bitrate };
 
         this.requestStartedAt = window.performance?.now?.() ?? 0;
         this.requestTimer = window.setTimeout(() => {
@@ -441,7 +443,8 @@ class hoverPreviewPlugin {
         }, REQUEST_TIMEOUT_MS);
 
         this.watchPlayback();
-        this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, maxClips);
+        this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, maxClips, height,
+            bitrate);
     }
 
     // The item the card stands for, already fetched by the web client for the
@@ -474,7 +477,7 @@ class hoverPreviewPlugin {
 
         try {
             const response = await fetch(api.getUrl('Users/' + userId + '/Items/' + itemId,
-                { Fields: 'Chapters' }), { headers, credentials: 'same-origin' });
+                { Fields: 'Chapters,MediaSources' }), { headers, credentials: 'same-origin' });
             if (!response?.ok) {
                 return null;
             }
@@ -489,7 +492,18 @@ class hoverPreviewPlugin {
                 ? item.Chapters.map((chapter) => Math.round((chapter?.StartPositionTicks || 0) / 10000))
                 : [];
 
-            return { durationMs: Math.round(ticks / 10000), chapters };
+            // The reel samples expensive sources fewer times, so it needs to
+            // know what the stream costs before the first seek.
+            const source = Array.isArray(item.MediaSources) ? item.MediaSources[0] : null;
+            const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
+            const video = streams.find((stream) => stream?.Type === 'Video');
+
+            return {
+                durationMs: Math.round(ticks / 10000),
+                chapters,
+                height: video?.Height || source?.Height || 0,
+                bitrate: video?.BitRate || source?.Bitrate || 0
+            };
         } catch (error) {
             return null;
         }

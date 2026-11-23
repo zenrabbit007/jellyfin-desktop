@@ -39,8 +39,11 @@ public:
   ///
   /// maxClips > 0 builds only that many clips of the reel; the client asks for
   /// a short one first so something is on screen quickly, then for all of them.
+  /// height and bitrate of the video stream pick how many clips the reel gets:
+  /// expensive sources get fewer, longer ones because each clip is a seek.
   Q_INVOKABLE void requestReel(const QString& cacheKey, const QString& url, qint64 durationMs,
-                               const QVariantList& chapterStartsMs, int maxClips);
+                               const QVariantList& chapterStartsMs, int maxClips, qint64 height,
+                               qint64 bitrate);
 
   /// Drops the request that is being built, for example because the pointer
   /// left the card. A late answer for it is never delivered.

@@ -11,12 +11,10 @@
 #include <mpv/client.h>
 
 namespace {
-// Six clips of 1.5s: the reel is nine seconds long, short enough for the ten
-// second budget but with every moment long enough to read as motion instead of
-// as a still image. Six clips also means six seeks, which is what a reel
-// actually costs.
-constexpr qint64 kClipMs = 1500;
-constexpr int kMaxClips = 6;
+// At or above these a seek reads and decodes several times what it does on a
+// normal stream; the same thresholds the seek bar previews use.
+constexpr qint64 kHeavyHeight = 1440;
+constexpr qint64 kHeavyBitrate = 25000000;
 
 // The reel is a few hundred pixels wide, so the source is downscaled before it
 // reaches the encoder. "area" is a box filter: the cheapest sensible downscale,
@@ -50,33 +48,47 @@ QString lastLogMessage(const QString& log)
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-qint64 PreviewReelWorker::clipLengthMs()
+PreviewReelWorker::Shape PreviewReelWorker::normalShape()
 {
-  return kClipMs;
+  // Nine seconds, with every moment long enough to read as motion instead of
+  // as a still image.
+  return Shape{ 1500, 6 };
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-int PreviewReelWorker::maxClips()
+PreviewReelWorker::Shape PreviewReelWorker::heavyShape()
 {
-  return kMaxClips;
+  // Eight seconds in half the seeks: on a 4K or high bitrate source a clip is
+  // several times as expensive, and fewer of them is the only lever that costs
+  // little quality.
+  return Shape{ 2000, 4 };
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+PreviewReelWorker::Shape PreviewReelWorker::shapeFor(qint64 height, qint64 bitrate)
+{
+  if (height >= kHeavyHeight || bitrate >= kHeavyBitrate)
+    return heavyShape();
+
+  return normalShape();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
                                                               const QVector<qint64>& chapterStartsMs,
-                                                              int limit)
+                                                              const Shape& shape, int limit)
 {
   QVector<Clip> clips;
 
   // Below two clips there is nothing to cut together.
-  if (durationMs < 2 * kClipMs)
+  if (durationMs < 2 * shape.clipMs)
     return clips;
 
   // Studio logos open most films and credits close them. A twentieth of the
   // item is enough to skip them without throwing away a short video's content.
   const qint64 margin = qMin<qint64>(5000, durationMs / 20);
   const qint64 lowest = margin;
-  const qint64 highest = qMax(lowest, durationMs - margin - kClipMs);
+  const qint64 highest = qMax(lowest, durationMs - margin - shape.clipMs);
   const qint64 span = highest - lowest;
 
   QVector<qint64> starts = chapterStartsMs;
@@ -95,9 +107,9 @@ QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
   QVector<qint64> anchors;
   if (chapters.size() >= 3) {
     for (const auto& chapter : chapters)
-      anchors.append((chapter.first + chapter.second) / 2 - kClipMs / 2);
+      anchors.append((chapter.first + chapter.second) / 2 - shape.clipMs / 2);
   } else {
-    const int count = qMax(1, qMin<int>(kMaxClips, static_cast<int>(span / kClipMs)));
+    const int count = qMax(1, qMin<int>(shape.maxClips, static_cast<int>(span / shape.clipMs)));
     for (int index = 0; index < count; ++index)
       anchors.append(lowest + span * (2 * index + 1) / (2 * count));
   }
@@ -105,9 +117,9 @@ QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
   // An item can have dozens of chapters. Take an even sample of them, so the
   // reel still covers the whole item instead of its first half.
   QVector<qint64> chosen;
-  if (anchors.size() > kMaxClips) {
-    for (int index = 0; index < kMaxClips; ++index)
-      chosen.append(anchors.at(static_cast<int>(qint64(index) * anchors.size() / kMaxClips)));
+  if (anchors.size() > shape.maxClips) {
+    for (int index = 0; index < shape.maxClips; ++index)
+      chosen.append(anchors.at(static_cast<int>(qint64(index) * anchors.size() / shape.maxClips)));
   } else {
     chosen = anchors;
   }
@@ -117,10 +129,10 @@ QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
 
     // Two chapters of a short item can sit closer together than one clip, and
     // showing the same range twice does not make a highlight.
-    if (!clips.isEmpty() && start < clips.last().startMs + kClipMs)
+    if (!clips.isEmpty() && start < clips.last().startMs + shape.clipMs)
       continue;
 
-    clips.append(Clip{ start, kClipMs });
+    clips.append(Clip{ start, shape.clipMs });
   }
 
   if (limit > 0 && clips.size() > limit)
@@ -343,7 +355,7 @@ bool PreviewReelWorker::readMediaInfo(quint64 id, const QString& url, MediaInfo&
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QString& url,
                                  qint64 durationMs, const QVariantList& chapterStartsMs,
-                                 int maxClips)
+                                 int maxClips, qint64 height, qint64 bitrate)
 {
   if (isCancelled(id))
     return;
@@ -369,7 +381,8 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
     return;
   }
 
-  const QVector<Clip> clips = pickClips(info.durationMs, info.chapterStartsMs, maxClips);
+  const Shape shape = shapeFor(height, bitrate);
+  const QVector<Clip> clips = pickClips(info.durationMs, info.chapterStartsMs, shape, maxClips);
   if (clips.isEmpty()) {
     emit failed(id, cacheKey, tr("The video is too short for a highlight preview"));
     return;

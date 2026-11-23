@@ -36,6 +36,28 @@ public:
     qint64 lengthMs = 0;
   };
 
+  /// How long the reel is and how many moments it shows.
+  ///
+  /// A clip costs one seek, and a seek costs the keyframe before it, so a
+  /// source that is expensive to read and decode is sampled fewer times with
+  /// slightly longer clips: half the seeks for a reel that is barely shorter.
+  struct Shape
+  {
+    qint64 clipMs = 0;
+    int maxClips = 0;
+  };
+
+  /// Six clips of 1.5s, a nine second reel.
+  static Shape normalShape();
+
+  /// Four clips of 2s, an eight second reel, for sources whose bitrate or
+  /// resolution makes every seek several times as expensive.
+  static Shape heavyShape();
+
+  /// Picks the shape for a video stream; height or bitrate of 0 means unknown,
+  /// which is treated as the normal case.
+  static Shape shapeFor(qint64 height, qint64 bitrate);
+
   explicit PreviewReelWorker(bool ignoreSslErrors, const QString& caFile, const QString& userAgent,
                              bool logTimings = false, QObject* parent = nullptr);
   ~PreviewReelWorker() override;
@@ -51,10 +73,7 @@ public:
   /// asks for to get something on screen while the rest is still being cut.
   /// The prefix is the same clips the uncapped call starts with.
   static QVector<Clip> pickClips(qint64 durationMs, const QVector<qint64>& chapterStartsMs,
-                                 int limit = 0);
-
-  static qint64 clipLengthMs();
-  static int maxClips();
+                                 const Shape& shape, int limit = 0);
 
   // Thread-safe. Lets the worker abandon a request that is no longer relevant.
   void setLatestRequest(quint64 id);
@@ -65,7 +84,7 @@ public Q_SLOTS:
   /// the item. When the duration is missing the worker opens the stream once to
   /// read them itself, which is slower but always works.
   void generate(quint64 id, const QString& cacheKey, const QString& url, qint64 durationMs,
-                const QVariantList& chapterStartsMs, int maxClips);
+                const QVariantList& chapterStartsMs, int maxClips, qint64 height, qint64 bitrate);
   void shutdown();
 
 Q_SIGNALS:
