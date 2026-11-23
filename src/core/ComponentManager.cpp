@@ -13,6 +13,7 @@
 #include "settings/SettingsComponent.h"
 #include "taskbar/TaskbarComponent.h"
 #include "trickplay/TrickplayComponent.h"
+#include "preview/PreviewReelComponent.h"
 #include "ui/WindowManager.h"
 #ifdef LINUX_DBUS
 #include "mpris/MprisComponent.h"
@@ -64,6 +65,7 @@ void ComponentManager::initialize()
   registerComponent(&PowerComponent::Get());
   registerComponent(&TaskbarComponent::Get());
   registerComponent(&TrickplayComponent::Get());
+  registerComponent(&PreviewReelComponent::Get());
   registerComponent(&WindowManager::Get());
 #ifdef LINUX_DBUS
   registerComponent(&MprisComponent::Get());

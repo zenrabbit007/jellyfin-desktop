@@ -20,6 +20,7 @@ const getPlugins = () => {
     const basePlugins = [
         'inputPlugin',
         'trickplayPlugin',
+        'hoverPreviewPlugin',
         'updatePlugin'
     ];
 

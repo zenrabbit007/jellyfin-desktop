@@ -312,6 +312,11 @@
         "hidden": true
       },
       {
+        "value": "debug.hover_preview",
+        "default": false,
+        "hidden": true
+      },
+      {
         "value": "refreshrate.auto_switch",
         "display_name": "Display Refresh Rate Sync",
         "help": "Sets the display refresh rate to the media refresh rate. The default is disabled.",
@@ -352,6 +357,12 @@
         "value": "trickplay_preview",
         "display_name": "Seek Bar Previews",
         "help": "Shows a frame of the video in the seek bar tooltip while hovering or dragging it. The frames are generated on the fly from the stream that is playing, so no server-side trickplay task is needed. Disable this if the previews are slow or cause playback problems.",
+        "default": true
+      },
+      {
+        "value": "hover_preview",
+        "display_name": "Card Hover Previews",
+        "help": "Shows a silent, looping highlight reel when the pointer rests on a video card. The reel is cut on the fly from the item's stream: ten short clips are taken from different points of the video, so nothing has to be generated ahead of time. The first hover on a card reads a few seconds of the video per clip and takes a moment; after that the reel is reused for the session. Disable this if previews are slow or cause playback problems.",
         "default": true
       },
       {

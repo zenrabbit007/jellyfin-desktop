@@ -1,0 +1,519 @@
+#include "PreviewReelWorker.h"
+
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QUrl>
+
+#include <algorithm>
+
+#include <mpv/client.h>
+
+namespace {
+// Ten clips of 1.5s: the reel is 15s long, and every moment in it is long
+// enough to read as motion instead of as a still image.
+constexpr qint64 kClipMs = 1500;
+constexpr int kMaxClips = 10;
+
+// The reel is a few hundred pixels wide, so the source is downscaled before it
+// reaches the encoder. "area" is a box filter: the cheapest sensible downscale,
+// and it does not alias on the detail a 4K frame loses.
+const char* kScaleFilter = "lavfi=[scale='min(iw,480)':-2:flags=area]";
+
+// A whole reel on a machine that is also decoding 4K needs room; these timeouts
+// only exist so a stalled stream cannot keep the worker forever.
+constexpr int kProbeTimeoutMs = 20000;
+constexpr int kEncodeTimeoutMs = 45000;
+
+const QByteArray kEbmlMagic = QByteArrayLiteral("\x1A\x45\xDF\xA3");
+
+QString mpvErrorString(int error)
+{
+  const char* str = mpv_error_string(error);
+  return str ? QString::fromUtf8(str) : QString::number(error);
+}
+
+QString seconds(qint64 milliseconds)
+{
+  return QString::number(milliseconds / 1000.0, 'f', 3);
+}
+
+// The last error mpv logged, which is far more specific than the error code of
+// an end-file event (a missing encoder and a dead stream both end that way).
+QString lastLogMessage(const QString& log)
+{
+  return log.trimmed();
+}
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+qint64 PreviewReelWorker::clipLengthMs()
+{
+  return kClipMs;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+int PreviewReelWorker::maxClips()
+{
+  return kMaxClips;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
+                                                              const QVector<qint64>& chapterStartsMs)
+{
+  QVector<Clip> clips;
+
+  // Below two clips there is nothing to cut together.
+  if (durationMs < 2 * kClipMs)
+    return clips;
+
+  // Studio logos open most films and credits close them. A twentieth of the
+  // item is enough to skip them without throwing away a short video's content.
+  const qint64 margin = qMin<qint64>(5000, durationMs / 20);
+  const qint64 lowest = margin;
+  const qint64 highest = qMax(lowest, durationMs - margin - kClipMs);
+  const qint64 span = highest - lowest;
+
+  QVector<qint64> starts = chapterStartsMs;
+  std::sort(starts.begin(), starts.end());
+
+  // A chapter ends where the next one begins; the last one ends with the item.
+  QVector<QPair<qint64, qint64>> chapters;
+  for (qint64 start : starts) {
+    if (start < 0 || start >= durationMs)
+      continue;
+    if (!chapters.isEmpty())
+      chapters.last().second = start;
+    chapters.append(qMakePair(start, durationMs));
+  }
+
+  QVector<qint64> anchors;
+  if (chapters.size() >= 3) {
+    for (const auto& chapter : chapters)
+      anchors.append((chapter.first + chapter.second) / 2 - kClipMs / 2);
+  } else {
+    const int count = qMax(1, qMin<int>(kMaxClips, static_cast<int>(span / kClipMs)));
+    for (int index = 0; index < count; ++index)
+      anchors.append(lowest + span * (2 * index + 1) / (2 * count));
+  }
+
+  // An item can have dozens of chapters. Take an even sample of them, so the
+  // reel still covers the whole item instead of its first half.
+  QVector<qint64> chosen;
+  if (anchors.size() > kMaxClips) {
+    for (int index = 0; index < kMaxClips; ++index)
+      chosen.append(anchors.at(static_cast<int>(qint64(index) * anchors.size() / kMaxClips)));
+  } else {
+    chosen = anchors;
+  }
+
+  for (qint64 anchor : chosen) {
+    const qint64 start = qBound(lowest, anchor, highest);
+
+    // Two chapters of a short item can sit closer together than one clip, and
+    // showing the same range twice does not make a highlight.
+    if (!clips.isEmpty() && start < clips.last().startMs + kClipMs)
+      continue;
+
+    clips.append(Clip{ start, kClipMs });
+  }
+
+  return clips;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+PreviewReelWorker::PreviewReelWorker(bool ignoreSslErrors, const QString& caFile,
+                                     const QString& userAgent, bool logTimings, QObject* parent)
+  : QObject(parent)
+  , m_ignoreSslErrors(ignoreSslErrors)
+  , m_caFile(caFile)
+  , m_userAgent(userAgent)
+  , m_logTimings(logTimings)
+{
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+PreviewReelWorker::~PreviewReelWorker() = default;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::setLatestRequest(quint64 id)
+{
+  m_latestId.store(id);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::requestShutdown()
+{
+  m_shutdown.store(true);
+  m_latestId.store(0);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::shutdown()
+{
+  requestShutdown();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+bool PreviewReelWorker::isCancelled(quint64 id) const
+{
+  return m_shutdown.load() || id != m_latestId.load();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+QString PreviewReelWorker::normalizeUrl(const QString& url)
+{
+  // mpv expects URLs to be percent-encoded, but plain local paths should be
+  // passed through untouched.
+  if (url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
+      url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)) {
+    return QUrl(url).toString(QUrl::FullyEncoded);
+  }
+
+  return url;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::applyNetworkOptions(mpv_handle* mpv) const
+{
+  mpv_set_option_string(mpv, "user-agent", m_userAgent.toUtf8().constData());
+  mpv_set_option_string(mpv, "network-timeout", "15");
+
+  if (m_ignoreSslErrors) {
+    mpv_set_option_string(mpv, "tls-ca-file", "");
+    mpv_set_option_string(mpv, "tls-verify", "no");
+  } else if (!m_caFile.isEmpty()) {
+    mpv_set_option_string(mpv, "tls-ca-file", m_caFile.toUtf8().constData());
+    mpv_set_option_string(mpv, "tls-verify", "yes");
+  } else {
+    mpv_set_option_string(mpv, "tls-verify", "yes");
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+mpv_handle* PreviewReelWorker::createPlayer(QString& error)
+{
+  mpv_handle* mpv = mpv_create();
+  if (!mpv) {
+    error = tr("Could not create a preview player");
+    return nullptr;
+  }
+
+  mpv_set_option_string(mpv, "config", "no");
+  mpv_set_option_string(mpv, "audio", "no");
+  mpv_set_option_string(mpv, "force-window", "no");
+  mpv_set_option_string(mpv, "osc", "no");
+  mpv_set_option_string(mpv, "osd-level", "0");
+  mpv_set_option_string(mpv, "input-default-bindings", "no");
+  mpv_set_option_string(mpv, "input-vo-keyboard", "no");
+  mpv_set_option_string(mpv, "sub-auto", "no");
+  mpv_set_option_string(mpv, "demuxer-mkv-probe-start-time", "no");
+  // Every clip is a seek, and a seek reads the file from the previous keyframe
+  // on. With the cache enabled mpv read far past the end of each clip, which
+  // pulled gigabytes off the server for a 4K reel; this keeps it to the clips.
+  mpv_set_option_string(mpv, "cache", "no");
+  mpv_set_option_string(mpv, "demuxer-readahead-secs", "1");
+  mpv_set_option_string(mpv, "demuxer-max-bytes", "16MiB");
+  mpv_set_option_string(mpv, "msg-level", "all=error");
+  applyNetworkOptions(mpv);
+
+  return mpv;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+bool PreviewReelWorker::readMediaInfo(quint64 id, const QString& url, MediaInfo& info,
+                                      QString& error)
+{
+  mpv_handle* mpv = createPlayer(error);
+  if (!mpv)
+    return false;
+
+  mpv_set_option_string(mpv, "vo", "null");
+  mpv_set_option_string(mpv, "pause", "yes");
+
+  int rc = mpv_initialize(mpv);
+  if (rc < 0) {
+    error = tr("Could not initialize the preview player: %1").arg(mpvErrorString(rc));
+    mpv_terminate_destroy(mpv);
+    return false;
+  }
+
+  mpv_request_log_messages(mpv, "error");
+
+  const QByteArray urlBytes = normalizeUrl(url).toUtf8();
+  const QByteArray options = QByteArrayLiteral("aid=no,sid=no,secondary-sid=no");
+  const char* args[] = { "loadfile", urlBytes.constData(), "replace", "-1", options.constData(),
+                         nullptr };
+
+  rc = mpv_command(mpv, args);
+  if (rc < 0) {
+    error = tr("Could not open the video for the highlight preview: %1").arg(mpvErrorString(rc));
+    mpv_terminate_destroy(mpv);
+    return false;
+  }
+
+  QElapsedTimer timer;
+  timer.start();
+
+  bool loaded = false;
+  QString lastLog;
+
+  while (timer.elapsed() < kProbeTimeoutMs) {
+    if (isCancelled(id)) {
+      error = tr("The highlight preview was cancelled");
+      mpv_terminate_destroy(mpv);
+      return false;
+    }
+
+    mpv_event* event = mpv_wait_event(mpv, 0.1);
+    if (!event || event->event_id == MPV_EVENT_NONE)
+      continue;
+
+    if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+      const auto* message = static_cast<const mpv_event_log_message*>(event->data);
+      if (message && message->text)
+        lastLog = QString::fromUtf8(message->text);
+      continue;
+    }
+
+    if (event->event_id == MPV_EVENT_FILE_LOADED) {
+      loaded = true;
+      break;
+    }
+
+    if (event->event_id == MPV_EVENT_END_FILE) {
+      const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
+      error = lastLogMessage(lastLog);
+      if (error.isEmpty()) {
+        error = tr("Could not open the video for the highlight preview: %1")
+                  .arg(endFile ? mpvErrorString(endFile->error) : tr("unknown error"));
+      }
+      mpv_terminate_destroy(mpv);
+      return false;
+    }
+  }
+
+  if (!loaded) {
+    error = tr("Timed out opening the video for the highlight preview");
+    mpv_terminate_destroy(mpv);
+    return false;
+  }
+
+  double duration = 0;
+  if (mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0 && duration > 0)
+    info.durationMs = static_cast<qint64>(duration * 1000);
+
+  mpv_node chapters;
+  if (mpv_get_property(mpv, "chapter-list", MPV_FORMAT_NODE, &chapters) >= 0) {
+    if (chapters.format == MPV_FORMAT_NODE_ARRAY) {
+      for (int index = 0; index < chapters.u.list->num; ++index) {
+        const mpv_node& chapter = chapters.u.list->values[index];
+        if (chapter.format != MPV_FORMAT_NODE_MAP)
+          continue;
+
+        for (int field = 0; field < chapter.u.list->num; ++field) {
+          const char* key = chapter.u.list->keys[field];
+          const mpv_node& value = chapter.u.list->values[field];
+          if (key && qstrcmp(key, "time") == 0 && value.format == MPV_FORMAT_DOUBLE)
+            info.chapterStartsMs.append(static_cast<qint64>(value.u.double_ * 1000));
+        }
+      }
+    }
+    mpv_free_node_contents(&chapters);
+  }
+
+  mpv_terminate_destroy(mpv);
+  return true;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QString& url)
+{
+  if (isCancelled(id))
+    return;
+
+  QString error;
+
+  MediaInfo info;
+  if (!readMediaInfo(id, url, info, error)) {
+    if (!isCancelled(id))
+      emit failed(id, cacheKey, error);
+    return;
+  }
+
+  const QVector<Clip> clips = pickClips(info.durationMs, info.chapterStartsMs);
+  if (clips.isEmpty()) {
+    emit failed(id, cacheKey, tr("The video is too short for a highlight preview"));
+    return;
+  }
+
+  const QByteArray data = encode(id, url, clips, error);
+
+  // A newer hover superseded this one; its result would be thrown away anyway.
+  if (isCancelled(id))
+    return;
+
+  if (data.isEmpty()) {
+    emit failed(id, cacheKey, error.isEmpty() ? tr("Could not build the highlight preview") : error);
+    return;
+  }
+
+  emit ready(id, cacheKey, QString::fromLatin1(data.toBase64()), clips.size());
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVector<Clip>& clips,
+                                     QString& error)
+{
+  QTemporaryDir dir;
+  if (!dir.isValid()) {
+    error = tr("Could not create a directory for the highlight preview");
+    return {};
+  }
+
+  const QString output = dir.filePath(QStringLiteral("reel.webm"));
+
+  mpv_handle* mpv = createPlayer(error);
+  if (!mpv)
+    return {};
+
+  // Give mpv an output file and it encodes the playlist below into it instead
+  // of displaying it.
+  mpv_set_option_string(mpv, "o", output.toUtf8().constData());
+  mpv_set_option_string(mpv, "of", "webm");
+  // VP9 in WebM is the one codec the browser is guaranteed to decode (the
+  // proprietary ones are not part of Qt WebEngine's ffmpeg). Every common mpv
+  // build includes libvpx; a build without it fails with the encoder's error.
+  mpv_set_option_string(mpv, "ovc", "libvpx-vp9");
+  // The reel is a few hundred pixels wide and only has to look alive while the
+  // pointer rests on a card, so the encoder takes its fastest settings.
+  mpv_set_option_string(mpv, "ovcopts", "deadline=realtime,cpu-used=8,crf=33");
+  // Encode as fast as the machine allows instead of in real time.
+  mpv_set_option_string(mpv, "untimed", "yes");
+  mpv_set_option_string(mpv, "hr-seek", "yes");
+  mpv_set_option_string(mpv, "vf", kScaleFilter);
+
+  int rc = mpv_initialize(mpv);
+  if (rc < 0) {
+    error = tr("Could not initialize the preview player: %1").arg(mpvErrorString(rc));
+    mpv_terminate_destroy(mpv);
+    return {};
+  }
+
+  mpv_request_log_messages(mpv, "error");
+
+  // The ranges become playlist entries. The first one replaces the (empty)
+  // playlist, the rest are appended before it can finish playing.
+  const QByteArray urlBytes = normalizeUrl(url).toUtf8();
+
+  for (int index = 0; index < clips.size(); ++index) {
+    const Clip& clip = clips.at(index);
+    const QByteArray options =
+      QStringLiteral("start=%1,end=%2,aid=no,sid=no,secondary-sid=no")
+        .arg(seconds(clip.startMs), seconds(clip.startMs + clip.lengthMs))
+        .toUtf8();
+
+    const char* args[] = { "loadfile",
+                           urlBytes.constData(),
+                           index == 0 ? "replace" : "append",
+                           "-1",
+                           options.constData(),
+                           nullptr };
+
+    rc = mpv_command(mpv, args);
+    if (rc < 0) {
+      error = tr("Could not queue the video for the highlight preview: %1").arg(mpvErrorString(rc));
+      mpv_terminate_destroy(mpv);
+      return {};
+    }
+  }
+
+  QElapsedTimer timer;
+  timer.start();
+
+  int finished = 0;
+  int loaded = 0;
+  bool done = false;
+  QString lastLog;
+
+  while (!done && timer.elapsed() < kEncodeTimeoutMs) {
+    if (isCancelled(id)) {
+      error = tr("The highlight preview was cancelled");
+      mpv_terminate_destroy(mpv);
+      return {};
+    }
+
+    mpv_event* event = mpv_wait_event(mpv, 0.1);
+    if (!event || event->event_id == MPV_EVENT_NONE)
+      continue;
+
+    switch (event->event_id) {
+    case MPV_EVENT_FILE_LOADED:
+      ++loaded;
+      break;
+
+    case MPV_EVENT_END_FILE: {
+      const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
+      if (endFile && endFile->reason == MPV_END_FILE_REASON_ERROR) {
+        error = lastLogMessage(lastLog);
+        if (error.isEmpty()) {
+          error = tr("Could not read the video for the highlight preview: %1")
+                    .arg(mpvErrorString(endFile->error));
+        }
+        mpv_terminate_destroy(mpv);
+        return {};
+      }
+
+      if (++finished >= clips.size())
+        done = true;
+      break;
+    }
+
+    case MPV_EVENT_IDLE:
+      // libmpv reports idle once at startup; only the end of the playlist is
+      // interesting here.
+      if (loaded > 0)
+        done = true;
+      break;
+
+    case MPV_EVENT_LOG_MESSAGE: {
+      const auto* message = static_cast<const mpv_event_log_message*>(event->data);
+      if (message && message->text)
+        lastLog = QString::fromUtf8(message->text);
+      break;
+    }
+
+    default:
+      break;
+    }
+  }
+
+  // This also flushes the muxer, so the WebM has its index and duration.
+  mpv_terminate_destroy(mpv);
+
+  if (!done) {
+    error = tr("Timed out building the highlight preview");
+    return {};
+  }
+
+  QFile file(output);
+  if (!file.open(QIODevice::ReadOnly)) {
+    error = tr("The highlight preview was not written");
+    return {};
+  }
+
+  const QByteArray data = file.readAll();
+  if (data.size() < 1024 || !data.startsWith(kEbmlMagic)) {
+    error = tr("The highlight preview came out empty");
+    return {};
+  }
+
+  if (m_logTimings) {
+    qDebug() << "Highlight preview:" << clips.size() << "clips," << data.size() << "bytes in"
+             << timer.elapsed() << "ms";
+  }
+
+  return data;
+}
