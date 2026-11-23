@@ -29,18 +29,17 @@ public:
   bool componentExport() override { return true; }
   bool componentInitialize() override;
 
-  /// Asks for a silent highlight reel of url, delivered through reelReady() or
-  /// reelFailed(). cacheKey identifies the request; the caller only gets an
-  /// answer for the request it asked for last.
+  /// Asks for a silent highlight reel of url, delivered in pieces through
+  /// reelChunk() or not at all through reelFailed(). cacheKey identifies the
+  /// request; the caller only gets an answer for the request it asked for last.
   ///
   /// durationMs (0 if unknown) and the chapter positions let the worker skip
   /// reading them from the stream, which is the slower half of a reel. The web
   /// client has both in the item it already loaded for the card.
   ///
-  /// maxClips > 0 builds only that many clips of the reel; the client asks for
-  /// a short one first so something is on screen quickly, then for all of them.
-  /// height and bitrate of the video stream pick how many clips the reel gets:
-  /// expensive sources get fewer, longer ones because each clip is a seek.
+  /// maxClips > 0 builds only that many clips of the reel. height and bitrate
+  /// of the video stream pick how many clips the reel gets: expensive sources
+  /// get fewer, longer ones because each clip is a seek.
   Q_INVOKABLE void requestReel(const QString& cacheKey, const QString& url, qint64 durationMs,
                                const QVariantList& chapterStartsMs, int maxClips, qint64 height,
                                qint64 bitrate);
@@ -50,13 +49,16 @@ public:
   Q_INVOKABLE void cancel();
 
 Q_SIGNALS:
-  /// data is a base64 encoded WebM with no audio track.
-  void reelReady(const QString& cacheKey, const QString& data, int clipCount);
+  /// data is the next piece of a base64 encoded WebM with no audio track, in
+  /// the order it has to be played. The pieces form a stream the browser can
+  /// already play from while the rest of the reel is still being cut; last
+  /// marks the piece that completes it.
+  void reelChunk(const QString& cacheKey, const QString& data, bool last);
   void reelFailed(const QString& cacheKey, const QString& error);
 
 private:
   void ensureWorker();
-  void onReady(quint64 id, const QString& cacheKey, const QString& data, int clipCount);
+  void onChunk(quint64 id, const QString& cacheKey, const QString& data, bool last);
   void onFailed(quint64 id, const QString& cacheKey, const QString& error);
 
   QThread* m_thread = nullptr;

@@ -15,10 +15,14 @@ struct mpv_handle;
 /// Builds a silent highlight reel from a video for the card hover preview.
 ///
 /// Unlike the trickplay thumbnails, the reel is not an image: it is a short
-/// WebM file (VP9, no audio track) that the web client plays in a <video>
+/// WebM stream (VP9, no audio track) that the web client feeds to a <video>
 /// element and loops. mpv is used for both halves of the job: one instance
 /// reads the item's duration and chapters, a second one encodes the picked
 /// ranges into a file in a private temporary directory.
+///
+/// The reel is handed over as it is being cut, one complete EBML element at a
+/// time, so the browser can start playing the opening clips while the rest is
+/// still being encoded.
 ///
 /// Every range is a seek, and a seek reads the file from the previous keyframe
 /// on, so a reel costs about ten trickplay hovers' worth of the source. That is
@@ -69,11 +73,18 @@ public:
   /// on the content of a scene instead of its fade-in. Otherwise the ranges are
   /// spread evenly over the item, leaving out its very beginning and end.
   ///
-  /// limit > 0 caps the result at its first clips, which is what the client
-  /// asks for to get something on screen while the rest is still being cut.
-  /// The prefix is the same clips the uncapped call starts with.
+  /// limit > 0 caps the result at its first clips.
   static QVector<Clip> pickClips(qint64 durationMs, const QVector<qint64>& chapterStartsMs,
                                  const Shape& shape, int limit = 0);
+
+  /// How many bytes at the start of data end on a complete top level element.
+  ///
+  /// A WebM file written for streaming is an EBML header, a Segment of unknown
+  /// length and then its children, which the muxer appends as it goes. Cutting
+  /// the growing file there is what makes a chunk safe to hand to a browser:
+  /// everything before the returned offset is self-contained, everything after
+  /// it is an element that is still being written.
+  static qsizetype completeElementBytes(const QByteArray& data);
 
   // Thread-safe. Lets the worker abandon a request that is no longer relevant.
   void setLatestRequest(quint64 id);
@@ -88,9 +99,11 @@ public Q_SLOTS:
   void shutdown();
 
 Q_SIGNALS:
-  /// data is the reel, base64 encoded WebM. clipCount tells a full reel from
-  /// the shortened one a very short item produces.
-  void ready(quint64 id, const QString& cacheKey, const QString& data, int clipCount);
+  /// A piece of the reel, base64 encoded WebM, in the order it has to be
+  /// played. Every chunk but the last one ends on an element boundary, so the
+  /// bytes received so far are a playable stream; last marks the end of the
+  /// reel, after which the stream is complete.
+  void chunk(quint64 id, const QString& cacheKey, const QString& data, bool last);
   void failed(quint64 id, const QString& cacheKey, const QString& error);
 
 private:
@@ -103,7 +116,8 @@ private:
 
   bool isCancelled(quint64 id) const;
   bool readMediaInfo(quint64 id, const QString& url, MediaInfo& info, QString& error);
-  QByteArray encode(quint64 id, const QString& url, const QVector<Clip>& clips, QString& error);
+  bool encode(quint64 id, const QString& cacheKey, const QString& url, const QVector<Clip>& clips,
+              QString& error);
   mpv_handle* createPlayer(QString& error);
   void applyNetworkOptions(mpv_handle* mpv) const;
   static QString normalizeUrl(const QString& url);

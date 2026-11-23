@@ -64,7 +64,7 @@ void PreviewReelComponent::ensureWorker()
   m_worker->moveToThread(m_thread);
 
   connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-  connect(m_worker, &PreviewReelWorker::ready, this, &PreviewReelComponent::onReady);
+  connect(m_worker, &PreviewReelWorker::chunk, this, &PreviewReelComponent::onChunk);
   connect(m_worker, &PreviewReelWorker::failed, this, &PreviewReelComponent::onFailed);
 
   m_thread->start();
@@ -109,13 +109,13 @@ void PreviewReelComponent::cancel()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelComponent::onReady(quint64 id, const QString& cacheKey, const QString& data,
-                                   int clipCount)
+void PreviewReelComponent::onChunk(quint64 id, const QString& cacheKey, const QString& data,
+                                   bool last)
 {
   if (id != m_latestRequestId)
     return;
 
-  emit reelReady(cacheKey, data, clipCount);
+  emit reelChunk(cacheKey, data, last);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

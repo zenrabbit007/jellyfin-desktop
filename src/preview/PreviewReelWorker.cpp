@@ -11,6 +11,18 @@
 #include <mpv/client.h>
 
 namespace {
+/// Length of the leading marker of an EBML variable size integer, or 0 when the
+/// first byte has none. Ids are at most 4 bytes, sizes at most 8.
+int vintLength(uchar first, int maxLength)
+{
+  for (int length = 1; length <= maxLength; ++length) {
+    if (first & (0x80 >> (length - 1)))
+      return length;
+  }
+
+  return 0;
+}
+
 // At or above these a seek reads and decodes several times what it does on a
 // normal stream; the same thresholds the seek bar previews use.
 constexpr qint64 kHeavyHeight = 1440;
@@ -71,6 +83,49 @@ PreviewReelWorker::Shape PreviewReelWorker::shapeFor(qint64 height, qint64 bitra
     return heavyShape();
 
   return normalShape();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+qsizetype PreviewReelWorker::completeElementBytes(const QByteArray& data)
+{
+  const auto* bytes = reinterpret_cast<const uchar*>(data.constData());
+  qsizetype offset = 0;
+  bool insideSegment = false;
+
+  while (offset < data.size()) {
+    const int idLength = vintLength(bytes[offset], 4);
+    if (!idLength || offset + idLength >= data.size())
+      break;
+
+    const qsizetype sizeOffset = offset + idLength;
+    const int sizeLength = vintLength(bytes[sizeOffset], 8);
+    if (!sizeLength || sizeOffset + sizeLength > data.size())
+      break;
+
+    quint64 size = bytes[sizeOffset] & (0xFF >> sizeLength);
+    for (int index = 1; index < sizeLength; ++index)
+      size = (size << 8) | bytes[sizeOffset + index];
+
+    const qsizetype bodyStart = sizeOffset + sizeLength;
+
+    // Only a Segment written for streaming leaves its size open, and its
+    // children carry their own sizes.
+    if (size == ((quint64(1) << (7 * sizeLength)) - 1)) {
+      if (insideSegment)
+        break;
+      insideSegment = true;
+      offset = bodyStart;
+      continue;
+    }
+
+    const qsizetype end = bodyStart + static_cast<qsizetype>(size);
+    if (end > data.size())
+      break;
+
+    offset = end;
+  }
+
+  return offset;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -388,43 +443,44 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
     return;
   }
 
-  const QByteArray data = encode(id, url, clips, error);
+  if (!encode(id, cacheKey, url, clips, error)) {
+    // A newer hover superseded this one; its result would be thrown away anyway.
+    if (isCancelled(id))
+      return;
 
-  // A newer hover superseded this one; its result would be thrown away anyway.
-  if (isCancelled(id))
-    return;
-
-  if (data.isEmpty()) {
     emit failed(id, cacheKey, error.isEmpty() ? tr("Could not build the highlight preview") : error);
     return;
   }
 
   if (m_logTimings)
     qDebug() << "Highlight preview: request took" << request.elapsed() << "ms in total";
-
-  emit ready(id, cacheKey, QString::fromLatin1(data.toBase64()), clips.size());
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVector<Clip>& clips,
-                                     QString& error)
+bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QString& url,
+                               const QVector<Clip>& clips, QString& error)
 {
   QTemporaryDir dir;
   if (!dir.isValid()) {
     error = tr("Could not create a directory for the highlight preview");
-    return {};
+    return false;
   }
 
   const QString output = dir.filePath(QStringLiteral("reel.webm"));
 
   mpv_handle* mpv = createPlayer(error);
   if (!mpv)
-    return {};
+    return false;
 
   // Give mpv an output file and it encodes the playlist below into it instead
   // of displaying it.
   mpv_set_option_string(mpv, "o", output.toUtf8().constData());
   mpv_set_option_string(mpv, "of", "webm");
+  // Streaming mode: the muxer writes a Segment of unknown length and flushes
+  // every packet instead of holding the whole reel back in a 256KB buffer until
+  // the file is closed. That is what makes the opening clips playable while the
+  // rest is still being encoded.
+  mpv_set_option_string(mpv, "ofopts", "live=1,flush_packets=1");
   // VP9 in WebM is the one codec the browser is guaranteed to decode (the
   // proprietary ones are not part of Qt WebEngine's ffmpeg). Every common mpv
   // build includes libvpx; a build without it fails with the encoder's error.
@@ -441,7 +497,7 @@ QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVect
   if (rc < 0) {
     error = tr("Could not initialize the preview player: %1").arg(mpvErrorString(rc));
     mpv_terminate_destroy(mpv);
-    return {};
+    return false;
   }
 
   mpv_request_log_messages(mpv, "error");
@@ -468,9 +524,51 @@ QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVect
     if (rc < 0) {
       error = tr("Could not queue the video for the highlight preview: %1").arg(mpvErrorString(rc));
       mpv_terminate_destroy(mpv);
-      return {};
+      return false;
     }
   }
+
+  // The muxer creates the file, so it cannot be opened before the first clip
+  // has been encoded.
+  QFile file(output);
+
+  // Bytes the muxer has written but which are not a complete element yet, and
+  // how far into the file they have been read.
+  QByteArray pending;
+  qint64 readOffset = 0;
+  qint64 sentBytes = 0;
+  QByteArray firstChunk;
+
+  auto readNewBytes = [&]() {
+    if (!file.isOpen() && !file.open(QIODevice::ReadOnly))
+      return;
+
+    file.seek(readOffset);
+    const QByteArray more = file.readAll();
+    if (more.isEmpty())
+      return;
+
+    readOffset += more.size();
+    pending.append(more);
+  };
+
+  // Hands over everything that forms complete elements. The browser can only
+  // take whole ones, so a half written cluster waits for the next round. The
+  // last call always answers, even with nothing left to say.
+  auto sendComplete = [&](bool last) {
+    const qsizetype complete = completeElementBytes(pending);
+    if (complete <= 0 && !last)
+      return;
+
+    const QByteArray data = pending.left(complete);
+    pending.remove(0, complete);
+
+    if (firstChunk.isEmpty() && !data.isEmpty())
+      firstChunk = data;
+
+    sentBytes += data.size();
+    emit chunk(id, cacheKey, QString::fromLatin1(data.toBase64()), last);
+  };
 
   QElapsedTimer timer;
   timer.start();
@@ -484,14 +582,14 @@ QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVect
     if (isCancelled(id)) {
       error = tr("The highlight preview was cancelled");
       mpv_terminate_destroy(mpv);
-      return {};
+      return false;
     }
 
-    mpv_event* event = mpv_wait_event(mpv, 0.1);
-    if (!event || event->event_id == MPV_EVENT_NONE)
-      continue;
+    // A short timeout keeps the chunks flowing: each round hands over whatever
+    // the muxer has finished writing since the last one.
+    mpv_event* event = mpv_wait_event(mpv, 0.03);
 
-    switch (event->event_id) {
+    switch (event ? event->event_id : MPV_EVENT_NONE) {
     case MPV_EVENT_FILE_LOADED:
       ++loaded;
       break;
@@ -505,7 +603,7 @@ QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVect
                     .arg(mpvErrorString(endFile->error));
         }
         mpv_terminate_destroy(mpv);
-        return {};
+        return false;
       }
 
       if (++finished >= clips.size())
@@ -530,32 +628,36 @@ QByteArray PreviewReelWorker::encode(quint64 id, const QString& url, const QVect
     default:
       break;
     }
+
+    readNewBytes();
+    sendComplete(false);
   }
 
-  // This also flushes the muxer, so the WebM has its index and duration.
+  // This also flushes the muxer.
   mpv_terminate_destroy(mpv);
+  file.close();
 
   if (!done) {
     error = tr("Timed out building the highlight preview");
-    return {};
+    return false;
   }
 
-  QFile file(output);
-  if (!file.open(QIODevice::ReadOnly)) {
-    error = tr("The highlight preview was not written");
-    return {};
-  }
+  readNewBytes();
 
-  const QByteArray data = file.readAll();
-  if (data.size() < 1024 || !data.startsWith(kEbmlMagic)) {
+  // A tail that is still incomplete can only be a cut off final cluster, which
+  // the browser would reject: it is dropped rather than appended.
+  pending.truncate(qMin(completeElementBytes(pending), pending.size()));
+  sendComplete(true);
+
+  if (!firstChunk.startsWith(kEbmlMagic) || sentBytes < 1024) {
     error = tr("The highlight preview came out empty");
-    return {};
+    return false;
   }
 
   if (m_logTimings) {
-    qDebug() << "Highlight preview:" << clips.size() << "clips," << data.size() << "bytes in"
+    qDebug() << "Highlight preview:" << clips.size() << "clips," << sentBytes << "bytes in"
              << timer.elapsed() << "ms";
   }
 
-  return data;
+  return true;
 }

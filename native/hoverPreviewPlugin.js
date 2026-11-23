@@ -1,9 +1,11 @@
 (function() {
 // Shows a silent, looping highlight reel on a video card once the pointer has
 // rested on it. The reel is cut by the native client from the item's own stream
-// -- ten 1.5s ranges spread over the whole video -- so nothing has to be
-// generated on the server ahead of time. The finished WebM is kept as a blob
-// URL, which makes going back to a card of this session instant.
+// -- a handful of short ranges spread over the whole video -- so nothing has to
+// be generated on the server ahead of time. The reel arrives while it is being
+// cut and is fed to the video element through MediaSource, so the opening clips
+// play long before the last one exists. A finished reel is kept as a blob URL,
+// which makes going back to a card of this session instant.
 // The reel takes a moment to cut, so the wait for the pointer to settle is
 // kept short: it only has to be long enough to be past a sweep over a card.
 const DWELL_MS = 300;
@@ -15,11 +17,9 @@ const LEAVE_GRACE_MS = 120;
 // The worker answers every request it receives; a lost answer must not leave a
 // card stuck on the loading bar.
 const REQUEST_TIMEOUT_MS = 90000;
-// The first request only cuts the opening clips of the reel. Two of them are a
-// few seconds of video that arrive in a fraction of the time the whole reel
-// needs, which is what makes a heavy file feel responsive: the short reel is
-// shown and looped while the rest is still being cut.
-const PREFIX_CLIPS = 2;
+// The reel is appended to the video element piece by piece, and the pieces are
+// the ones the reel has to be played back as.
+const STREAM_MIME = 'video/webm; codecs="vp9"';
 // Reels are a few hundred KB; a handful of them is enough to make the grid feel
 // instant without holding the session's worth of video in memory.
 const CACHE_LIMIT = 8;
@@ -112,16 +112,11 @@ class hoverPreviewPlugin {
 
         this.playbackManager = playbackManager;
         this.api = null;
-        // itemKey -> object URL of the reel that was built for it.
+        // itemKey -> object URL of the complete reel that was built for it.
         this.cache = new Map();
-        // itemKey -> object URL of the opening clips, shown while the whole
-        // reel is still being cut.
-        this.partials = new Map();
-        // What the request in flight was asked for, so its answer can be told
-        // apart from a partial one.
-        this.pendingClips = 0;
-        this.pendingRequest = null;
-        this.pendingBackground = false;
+        // The reel in flight: the pieces received so far, so they can be kept as
+        // one blob once the last one is in.
+        this.pendingChunks = [];
         // itemId -> promise of {durationMs, chapters}; the card already knows
         // the item, so the reel does not have to read it off the stream.
         this.infoCache = new Map();
@@ -134,6 +129,9 @@ class hoverPreviewPlugin {
         this.overlay = null;
         this.overlayCard = null;
         this.video = null;
+        // The <video> element and the MediaSource feeding it, while a reel is
+        // arriving.
+        this.streamPlayer = null;
         this.shownKey = null;
         this.shownSrc = null;
         this.pendingKey = null;
@@ -171,8 +169,8 @@ class hoverPreviewPlugin {
             return;
         }
 
-        this.api.previewReel.reelReady.connect((cacheKey, data, clipCount) => {
-            this.onReelReady(cacheKey, data, clipCount);
+        this.api.previewReel.reelChunk.connect((cacheKey, data, last) => {
+            this.onReelChunk(cacheKey, data, last);
         });
         this.api.previewReel.reelFailed.connect((cacheKey, reason) => {
             this.onReelFailed(cacheKey, reason);
@@ -400,51 +398,34 @@ class hoverPreviewPlugin {
             return;
         }
 
-        const partial = this.partials.get(item.key);
-        if (partial) {
-            // The opening clips are already here; the rest follows behind them.
-            this.showPreview(card, partial);
-            this.requestReel(item.key, url, metadata, 0, true);
-            return;
-        }
-
         this.showLoading(card);
-        this.requestReel(item.key, url, metadata, PREFIX_CLIPS, false);
+        this.requestReel(item.key, url, metadata);
     }
 
-    // background is true for the request that extends the preview that is
-    // already playing: it must not bring the loading bar back, and a timeout
-    // must not take the short reel down with it.
-    requestReel(cacheKey, url, info, maxClips, background) {
+    requestReel(cacheKey, url, info) {
         const durationMs = info ? info.durationMs : 0;
         const chapters = info ? info.chapters : [];
         const height = info ? info.height || 0 : 0;
         const bitrate = info ? info.bitrate || 0 : 0;
 
-        this.debug('Hover Preview: requesting ' + (maxClips > 0 ? maxClips + ' clips' : 'the reel')
-            + ' for ' + cacheKey);
+        this.debug('Hover Preview: requesting the reel for ' + cacheKey);
 
         this.clearRequestTimer();
         this.pendingKey = cacheKey;
-        this.pendingClips = maxClips;
-        this.pendingBackground = background;
-        this.pendingRequest = { url, durationMs, chapters, height, bitrate };
+        this.pendingChunks = [];
 
         this.requestStartedAt = window.performance?.now?.() ?? 0;
         this.requestTimer = window.setTimeout(() => {
             this.requestTimer = undefined;
-            const wasBackground = this.pendingBackground;
             this.pendingKey = null;
-            this.pendingClips = 0;
-            this.pendingRequest = null;
-            if (!wasBackground) {
-                this.hidePreview();
-            }
+            this.pendingChunks = [];
+            this.failed.add(cacheKey);
+            console.warn('Hover Preview: the reel for ' + cacheKey + ' never finished');
+            this.hidePreview();
         }, REQUEST_TIMEOUT_MS);
 
         this.watchPlayback();
-        this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, maxClips, height,
-            bitrate);
+        this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, 0, height, bitrate);
     }
 
     // The item the card stands for, already fetched by the web client for the
@@ -509,70 +490,263 @@ class hoverPreviewPlugin {
         }
     }
 
-    onReelReady(cacheKey, data, clipCount) {
+    onReelChunk(cacheKey, data, last) {
         if (cacheKey !== this.pendingKey) {
             return;
         }
 
-        const requested = this.pendingClips;
-        const request = this.pendingRequest;
-
-        this.pendingKey = null;
-        this.pendingClips = 0;
-        this.pendingBackground = false;
-        this.pendingRequest = null;
-        this.clearRequestTimer();
-
-        let url;
+        let bytes;
         try {
-            const blob = new Blob([base64ToBytes(data)], { type: 'video/webm' });
-            url = URL.createObjectURL(blob);
+            bytes = base64ToBytes(data);
         } catch (error) {
-            console.error('Hover Preview: could not decode the reel', error);
-            this.failed.add(cacheKey);
-            this.hidePreview();
+            console.error('Hover Preview: could not decode a piece of the reel', error);
+            this.onReelFailed(cacheKey, 'unreadable piece');
             return;
         }
 
-        const elapsed = Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt);
-        this.debug('Hover Preview: ' + clipCount + ' clips for ' + cacheKey + ' after ' + elapsed + ' ms');
+        if (bytes.length > 0) {
+            this.pendingChunks.push(bytes);
+        }
 
-        // The pointer may have moved on while the reel was being built.
+        // A reel that is complete is kept even when the pointer has moved on:
+        // the next hover of this card can then be shown at once.
+        const url = last ? this.takeReel(cacheKey) : null;
+
+        // The pointer may have left while this piece was being cut.
         const hovered = this.hoverCard ? this.cardItem(this.hoverCard) : null;
-        const stillThere = hovered && hovered.key === cacheKey && !this.isPlaying();
-
-        if (requested > 0 && clipCount >= requested) {
-            // Capped at what was asked for, so the item has more to give. Show
-            // it and let the rest of the reel follow.
-            this.storePartial(cacheKey, url);
-
-            if (stillThere) {
-                this.showPreview(this.hoverCard, url);
-                this.requestReel(cacheKey, request.url, request, 0, true);
-            }
+        if (!hovered || hovered.key !== cacheKey || this.isPlaying()) {
             return;
         }
 
-        this.store(cacheKey, url);
-        this.dropPartial(cacheKey);
+        const player = this.streamPlayer || this.startStreaming(this.hoverCard, cacheKey);
+        if (bytes.length > 0) {
+            this.appendChunk(player, bytes);
+        }
 
-        if (stillThere) {
-            if (this.previewCard && this.shownKey === cacheKey && this.video) {
-                this.swapVideo(url);
-            } else {
-                this.showPreview(this.hoverCard, url);
-            }
-        } else if (this.previewCard) {
-            this.hidePreview();
+        if (last) {
+            this.finishReel(player, url);
         }
     }
 
+    // Starts playing what has arrived so far. The reel is cut and handed over
+    // element by element, so the opening clips are on screen while the rest of
+    // it is still being encoded behind them.
+    startStreaming(card, cacheKey) {
+        const overlay = card ? this.ensureOverlay(card) : null;
+        if (overlay) {
+            overlay.classList.remove(LOADING_CLASS);
+        }
+
+        const video = document.createElement('video');
+        video.muted = true;
+        video.loop = true;
+        video.playsInline = true;
+        video.autoplay = true;
+        video.setAttribute('muted', '');
+        video.setAttribute('playsinline', '');
+        video.preload = 'auto';
+        overlay?.appendChild(video);
+
+        const player = {
+            video,
+            card,
+            cacheKey,
+            mediaSource: null,
+            sourceBuffer: null,
+            objectUrl: null,
+            queue: [],
+            sending: false,
+            ending: false,
+            started: false
+        };
+
+        this.video = video;
+        this.previewCard = card;
+        this.shownKey = cacheKey;
+        this.shownSrc = null;
+        this.streamPlayer = player;
+        this.watchPlayback();
+        this.keepLooping(video);
+
+        if (!this.canStream()) {
+            // Without MediaSource the reel is played as one blob once it is
+            // complete; there is nothing to append it to until then.
+            return player;
+        }
+
+        const mediaSource = new window.MediaSource();
+        player.mediaSource = mediaSource;
+        player.objectUrl = URL.createObjectURL(mediaSource);
+        video.src = player.objectUrl;
+
+        mediaSource.addEventListener('sourceopen', () => {
+            if (this.streamPlayer !== player || !player.mediaSource) {
+                return;
+            }
+
+            try {
+                player.sourceBuffer = mediaSource.addSourceBuffer(STREAM_MIME);
+            } catch (error) {
+                console.error('Hover Preview: the browser refused the reel format', error);
+                return;
+            }
+
+            player.sourceBuffer.addEventListener('updateend', () => this.onChunkAppended(player));
+            this.appendNextChunk(player);
+        }, { once: true });
+
+        return player;
+    }
+
+    canStream() {
+        try {
+            return typeof window.MediaSource !== 'undefined'
+                && window.MediaSource.isTypeSupported(STREAM_MIME);
+        } catch (error) {
+            return false;
+        }
+    }
+
+    appendChunk(player, bytes) {
+        // Without a MediaSource the reel is played as one blob once the last
+        // piece is in, so the pieces are collected rather than queued twice.
+        if (!player.mediaSource) {
+            return;
+        }
+
+        // The MediaSource may not be open yet; the queue survives until it is.
+        player.queue.push(bytes);
+        this.appendNextChunk(player);
+    }
+
+    appendNextChunk(player) {
+        const buffer = player.sourceBuffer;
+        if (!buffer || player.sending || buffer.updating || this.streamPlayer !== player) {
+            return;
+        }
+
+        const next = player.queue.shift();
+        if (next) {
+            player.sending = true;
+            try {
+                buffer.appendBuffer(next);
+            } catch (error) {
+                player.sending = false;
+                console.warn('Hover Preview: could not append a piece of the reel', error);
+                this.onReelFailed(player.cacheKey, 'unplayable piece');
+            }
+            return;
+        }
+
+        if (!player.ending || player.mediaSource?.readyState !== 'open') {
+            return;
+        }
+
+        // Nothing left to append: give the reel the length it ended up with, so
+        // the browser knows where it loops.
+        player.ending = false;
+        try {
+            const buffered = buffer.buffered;
+            if (buffered.length > 0) {
+                player.mediaSource.duration = buffered.end(buffered.length - 1);
+            }
+            player.mediaSource.endOfStream();
+        } catch (error) {
+            // Already closed; the reel still plays what it has.
+        }
+    }
+
+    onChunkAppended(player) {
+        player.sending = false;
+
+        if (!player.started && player.sourceBuffer?.buffered.length > 0) {
+            player.started = true;
+
+            const elapsed = Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt);
+            this.debug('Hover Preview: first clips of ' + player.cacheKey + ' playing after '
+                + elapsed + ' ms');
+
+            const reveal = () => {
+                if (this.streamPlayer === player) {
+                    this.overlay?.classList.add(VISIBLE_CLASS);
+                }
+            };
+
+            if (player.video.readyState >= 2) {
+                reveal();
+            } else {
+                player.video.addEventListener('canplay', reveal, { once: true });
+            }
+
+            const play = player.video.play();
+            if (play && typeof play.catch === 'function') {
+                play.catch(() => {
+                    // Autoplay can still be refused (for example while the
+                    // window is in the background); the reel then stays on its
+                    // first frame.
+                });
+            }
+        }
+
+        this.appendNextChunk(player);
+    }
+
+    // Turns the pieces received so far into one file, which is what a later
+    // hover of this card plays without asking for anything.
+    takeReel(cacheKey) {
+        this.pendingKey = null;
+        this.clearRequestTimer();
+
+        const elapsed = Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt);
+        this.debug('Hover Preview: whole reel for ' + cacheKey + ' after ' + elapsed + ' ms');
+
+        let url = null;
+        try {
+            url = URL.createObjectURL(new Blob(this.pendingChunks, { type: 'video/webm' }));
+        } catch (error) {
+            console.error('Hover Preview: could not keep the reel', error);
+        }
+
+        this.pendingChunks = [];
+
+        if (url) {
+            this.store(cacheKey, url);
+        }
+
+        return url;
+    }
+
+    // The last piece is in: nothing is left to append, so the stream is closed
+    // and the reel keeps looping.
+    finishReel(player, url) {
+        if (!player.sourceBuffer) {
+            // No MediaSource: this is the first moment the reel can be played.
+            if (url && this.streamPlayer === player) {
+                // The URL belongs to the cache, not to this player, so it is
+                // not revoked when the preview goes away.
+                player.video.src = url;
+                this.shownSrc = url;
+
+                const play = player.video.play();
+                if (play && typeof play.catch === 'function') {
+                    play.catch(() => {});
+                }
+            }
+            return;
+        }
+
+        // The end of stream is declared once the last piece has been appended.
+        player.ending = true;
+        this.appendNextChunk(player);
+    }
+
     onReelFailed(cacheKey, reason) {
-        if (cacheKey !== this.pendingKey) {
+        if (cacheKey !== this.pendingKey && cacheKey !== this.streamPlayer?.cacheKey) {
             return;
         }
 
         this.pendingKey = null;
+        this.pendingChunks = [];
         this.clearRequestTimer();
         this.failed.add(cacheKey);
         console.warn('Hover Preview: could not build a reel for ' + cacheKey + ' after '
@@ -580,90 +754,43 @@ class hoverPreviewPlugin {
         this.hidePreview();
     }
 
-    storePartial(cacheKey, url) {
-        const previous = this.partials.get(cacheKey);
-        this.partials.set(cacheKey, url);
-
-        if (previous && previous !== url && previous !== this.shownSrc) {
-            URL.revokeObjectURL(previous);
-        }
-
-        while (this.partials.size > CACHE_LIMIT) {
-            const oldest = this.partials.keys().next().value;
-            const evicted = this.partials.get(oldest);
-            this.partials.delete(oldest);
-            if (evicted !== this.shownSrc) {
-                URL.revokeObjectURL(evicted);
-            }
-        }
-    }
-
-    dropPartial(cacheKey) {
-        const url = this.partials.get(cacheKey);
-        this.partials.delete(cacheKey);
-
-        // The element that was playing it may still be fading out.
-        if (url && url !== this.shownSrc) {
-            window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-        }
-    }
-
-    // Replace the reel that is playing with the complete one. Both start with
-    // the same clips, so the new file is seeked to the position the short one
-    // had reached and faded in, which keeps the picture continuous.
-    swapVideo(url) {
-        const overlay = this.overlay;
-        const previous = this.video;
-        if (!overlay || !previous) {
+    // A reel cut for streaming has no declared length, so a browser playing it
+    // as a blob does not know where it ends and stops on its last frame instead
+    // of looping. The end of what it has buffered is that loop point.
+    keepLooping(video) {
+        if (video.dataset.jmpLooping) {
             return;
         }
+        video.dataset.jmpLooping = '1';
 
-        const at = previous.currentTime || 0;
-
-        const next = document.createElement('video');
-        next.muted = true;
-        next.loop = true;
-        next.playsInline = true;
-        next.autoplay = true;
-        next.setAttribute('muted', '');
-        next.setAttribute('playsinline', '');
-        next.preload = 'auto';
-        next.src = url;
-        next.style.position = 'absolute';
-        next.style.top = '0';
-        next.style.left = '0';
-        next.style.opacity = '0';
-        next.style.transition = 'opacity 200ms ease-out';
-        overlay.appendChild(next);
-
-        const reveal = () => {
-            if (!next.isConnected) {
+        const restart = () => {
+            if (!video.isConnected || video.readyState < 2) {
                 return;
             }
-            if (Number.isFinite(next.duration) && next.duration > 0) {
-                next.currentTime = at % next.duration;
+            if (Number.isFinite(video.duration) && video.duration > 0) {
+                // The browser knows the length and loops on its own.
+                return;
             }
-            const play = next.play();
+
+            const buffered = video.buffered;
+            if (!buffered.length) {
+                return;
+            }
+
+            const end = buffered.end(buffered.length - 1);
+            if (end > 0 && video.currentTime >= end - 0.12) {
+                video.currentTime = 0;
+            }
+        };
+
+        video.addEventListener('timeupdate', restart);
+        video.addEventListener('ended', () => {
+            video.currentTime = 0;
+            const play = video.play();
             if (play && typeof play.catch === 'function') {
                 play.catch(() => {});
             }
-            next.style.opacity = '1';
-            previous.style.transition = 'opacity 200ms ease-out';
-            previous.style.opacity = '0';
-            window.setTimeout(() => {
-                previous.pause();
-                previous.remove();
-            }, 260);
-        };
-
-        if (next.readyState >= 2) {
-            reveal();
-        } else {
-            next.addEventListener('canplay', reveal, { once: true });
-        }
-
-        this.video = next;
-        this.shownSrc = url;
+        });
     }
 
     store(cacheKey, url) {
@@ -744,7 +871,9 @@ class hoverPreviewPlugin {
         this.previewCard = card;
         this.shownKey = this.cardItem(card)?.key ?? null;
         this.shownSrc = url;
+        this.streamPlayer = null;
         this.watchPlayback();
+        this.keepLooping(video);
 
         const reveal = () => overlay.classList.add(VISIBLE_CLASS);
         if (video.readyState >= 2) {
@@ -771,9 +900,7 @@ class hoverPreviewPlugin {
 
         if (this.pendingKey !== null) {
             this.pendingKey = null;
-            this.pendingClips = 0;
-            this.pendingBackground = false;
-            this.pendingRequest = null;
+            this.pendingChunks = [];
             this.clearRequestTimer();
             this.api?.previewReel?.cancel?.();
         }
@@ -782,6 +909,30 @@ class hoverPreviewPlugin {
     }
 
     removeVideo() {
+        const player = this.streamPlayer;
+        this.streamPlayer = null;
+
+        if (player) {
+            player.queue = [];
+            player.ending = false;
+
+            try {
+                if (player.mediaSource?.readyState === 'open') {
+                    player.mediaSource.endOfStream();
+                }
+            } catch (error) {
+                // Already closed; nothing to end.
+            }
+
+            player.sourceBuffer = null;
+            player.mediaSource = null;
+
+            if (player.objectUrl) {
+                URL.revokeObjectURL(player.objectUrl);
+                player.objectUrl = null;
+            }
+        }
+
         if (this.video) {
             this.video.pause();
             this.video.removeAttribute('src');

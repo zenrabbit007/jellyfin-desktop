@@ -11,10 +11,22 @@
 namespace {
 const QByteArray kEbmlMagic = QByteArrayLiteral("\x1A\x45\xDF\xA3");
 
-bool isWebM(const QString& base64)
+bool isWebM(const QByteArray& data)
 {
-  const QByteArray data = QByteArray::fromBase64(base64.toLatin1());
   return data.size() > 1024 && data.startsWith(kEbmlMagic);
+}
+
+// The pieces of a reel, in the order the worker handed them over.
+QByteArray assembleReel(const QSignalSpy& chunkSpy)
+{
+  QByteArray reel;
+  for (const QList<QVariant>& args : chunkSpy) {
+    reel.append(QByteArray::fromBase64(args.at(2).toString().toLatin1()));
+    if (args.at(3).toBool())
+      break;
+  }
+
+  return reel;
 }
 
 QVector<qint64> chapterStarts(qint64 stepMs, qint64 durationMs)
@@ -41,9 +53,10 @@ private slots:
   void testTooShortForAPreview();
   void testClipsDoNotOverlap();
   void testBuildsAReelFromTheStream();
+  void testChunksEndOnElementBoundaries();
   void testComponentDeliversReel();
   void testUsesTheMetadataTheClientAlreadyHas();
-  void testPrefixIsTheStartOfTheFullReel();
+  void testCapKeepsTheLeadingClips();
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -203,19 +216,59 @@ void TestPreviewReel::testBuildsAReelFromTheStream()
   QVERIFY2(!media.isEmpty(), "Test video not found");
 
   PreviewReelWorker worker(false, QString(), QString());
-  QSignalSpy readySpy(&worker, &PreviewReelWorker::ready);
+  QSignalSpy chunkSpy(&worker, &PreviewReelWorker::chunk);
   QSignalSpy failedSpy(&worker, &PreviewReelWorker::failed);
 
   worker.setLatestRequest(1);
   worker.generate(1, QStringLiteral("item|reel"), media, 0, {}, 0, 0, 0);
 
-  QCOMPARE(failedSpy.count(), 0);
-  QCOMPARE(readySpy.count(), 1);
+  QVERIFY2(failedSpy.isEmpty(), qPrintable(failedSpy.value(0).value(2).toString()));
+  QVERIFY2(chunkSpy.count() > 0, "The reel was never handed over");
 
-  const QList<QVariant> args = readySpy.at(0);
-  QCOMPARE(args.at(1).toString(), QStringLiteral("item|reel"));
-  QCOMPARE(args.at(3).toInt(), 1);
-  QVERIFY2(isWebM(args.at(2).toString()), "The reel is not a WebM file");
+  // Only the last piece says the reel is complete; everything before it is a
+  // stream the browser is meant to start playing.
+  QCOMPARE(chunkSpy.last().at(3).toBool(), true);
+  for (int index = 0; index < chunkSpy.count() - 1; ++index)
+    QCOMPARE(chunkSpy.at(index).at(3).toBool(), false);
+
+  QCOMPARE(chunkSpy.at(0).at(1).toString(), QStringLiteral("item|reel"));
+
+  const QByteArray reel = assembleReel(chunkSpy);
+  QVERIFY2(isWebM(reel), "The reel is not a WebM file");
+
+  // Every piece but the last ends on a whole element, otherwise a browser
+  // could not append it to a SourceBuffer.
+  for (int index = 0; index < chunkSpy.count() - 1; ++index) {
+    const QByteArray piece = QByteArray::fromBase64(chunkSpy.at(index).at(2).toString().toLatin1());
+    QCOMPARE(PreviewReelWorker::completeElementBytes(piece), piece.size());
+  }
+
+  QCOMPARE(PreviewReelWorker::completeElementBytes(reel), reel.size());
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void TestPreviewReel::testChunksEndOnElementBoundaries()
+{
+  // An EBML header, a Segment whose length is left open (as a streamed WebM
+  // writes it) and two clusters, one of them still being written.
+  const QByteArray header = QByteArray::fromHex("1a45dfa382aabb");
+  const QByteArray segment = QByteArray::fromHex("18538067ff");
+  const QByteArray cluster = QByteArray::fromHex("1f43b6758401020304");
+  const QByteArray cut = cluster.left(cluster.size() - 2);
+
+  QCOMPARE(PreviewReelWorker::completeElementBytes(header), header.size());
+  QCOMPARE(PreviewReelWorker::completeElementBytes(header + segment),
+           header.size() + segment.size());
+  QCOMPARE(PreviewReelWorker::completeElementBytes(header + segment + cluster),
+           header.size() + segment.size() + cluster.size());
+
+  // A half written element stays out of the answer.
+  QCOMPARE(PreviewReelWorker::completeElementBytes(header + segment + cluster + cut),
+           header.size() + segment.size() + cluster.size());
+
+  // Nothing at all, and a single byte, are not element boundaries.
+  QCOMPARE(PreviewReelWorker::completeElementBytes({}), 0);
+  QCOMPARE(PreviewReelWorker::completeElementBytes(header + QByteArray("\x1f")), header.size());
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -227,33 +280,41 @@ void TestPreviewReel::testComponentDeliversReel()
   PreviewReelComponent& component = PreviewReelComponent::Get();
   QVERIFY(component.componentInitialize());
 
-  QSignalSpy readySpy(&component, &PreviewReelComponent::reelReady);
+  QSignalSpy chunkSpy(&component, &PreviewReelComponent::reelChunk);
   QSignalSpy failedSpy(&component, &PreviewReelComponent::reelFailed);
 
   component.requestReel(QStringLiteral("component|reel"), media, 0, {}, 0, 0, 0);
 
-  QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() > 0 || failedSpy.count() > 0, 60000);
+  QTRY_VERIFY_WITH_TIMEOUT(!chunkSpy.isEmpty() || failedSpy.count() > 0, 60000);
   QCOMPARE(failedSpy.count(), 0);
 
-  const QList<QVariant> args = readySpy.at(0);
-  QCOMPARE(args.at(0).toString(), QStringLiteral("component|reel"));
-  QCOMPARE(args.at(2).toInt(), 1);
-  QVERIFY2(isWebM(args.at(1).toString()), "The reel is not a WebM file");
+  QTRY_VERIFY_WITH_TIMEOUT(chunkSpy.last().at(2).toBool(), 60000);
+  QCOMPARE(chunkSpy.at(0).at(0).toString(), QStringLiteral("component|reel"));
+
+  // The spy stores the arguments as they came, without the cache key column
+  // assembleReel expects, so the reel is put together here.
+  QByteArray reel;
+  for (const QList<QVariant>& args : chunkSpy) {
+    reel.append(QByteArray::fromBase64(args.at(1).toString().toLatin1()));
+    if (args.at(2).toBool())
+      break;
+  }
+
+  QVERIFY2(isWebM(reel), "The reel is not a WebM file");
 }
 
-void TestPreviewReel::testPrefixIsTheStartOfTheFullReel()
+void TestPreviewReel::testCapKeepsTheLeadingClips()
 {
   const qint64 duration = 40 * 60 * 1000;
 
   const QVector<PreviewReelWorker::Clip> full = PreviewReelWorker::pickClips(duration, {}, PreviewReelWorker::normalShape());
-  const QVector<PreviewReelWorker::Clip> prefix = PreviewReelWorker::pickClips(duration, {}, PreviewReelWorker::normalShape(), 2);
+  const QVector<PreviewReelWorker::Clip> capped = PreviewReelWorker::pickClips(duration, {}, PreviewReelWorker::normalShape(), 2);
 
-  // The short reel the client shows first has to be the beginning of the long
-  // one, otherwise swapping the two would jump to a different moment.
-  QCOMPARE(prefix.size(), 2);
-  QCOMPARE(prefix.at(0).startMs, full.at(0).startMs);
-  QCOMPARE(prefix.at(1).startMs, full.at(1).startMs);
-  QCOMPARE(prefix.at(1).lengthMs, full.at(1).lengthMs);
+  // A capped call has to answer with the clips the uncapped one starts with.
+  QCOMPARE(capped.size(), 2);
+  QCOMPARE(capped.at(0).startMs, full.at(0).startMs);
+  QCOMPARE(capped.at(1).startMs, full.at(1).startMs);
+  QCOMPARE(capped.at(1).lengthMs, full.at(1).lengthMs);
 
   // A cap larger than the reel is not a problem.
   QCOMPARE(PreviewReelWorker::pickClips(duration, {}, PreviewReelWorker::normalShape(), 99).size(), full.size());
@@ -265,7 +326,7 @@ void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
   QVERIFY2(!media.isEmpty(), "Test video not found");
 
   PreviewReelWorker worker(false, QString(), QString());
-  QSignalSpy readySpy(&worker, &PreviewReelWorker::ready);
+  QSignalSpy chunkSpy(&worker, &PreviewReelWorker::chunk);
   QSignalSpy failedSpy(&worker, &PreviewReelWorker::failed);
 
   // The web client already read the item; the worker must not need the stream
@@ -274,9 +335,9 @@ void TestPreviewReel::testUsesTheMetadataTheClientAlreadyHas()
   worker.generate(1, QStringLiteral("item|known"), media, 4000, {}, 0, 0, 0);
 
   QCOMPARE(failedSpy.count(), 0);
-  QCOMPARE(readySpy.count(), 1);
-  QCOMPARE(readySpy.at(0).at(3).toInt(), 1);
-  QVERIFY2(isWebM(readySpy.at(0).at(2).toString()), "The reel is not a WebM file");
+  QVERIFY2(chunkSpy.count() > 0, "The reel was never handed over");
+  QCOMPARE(chunkSpy.last().at(3).toBool(), true);
+  QVERIFY2(isWebM(assembleReel(chunkSpy)), "The reel is not a WebM file");
 
   // A duration the client got wrong cannot produce a reel.
   worker.setLatestRequest(2);
