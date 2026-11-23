@@ -200,7 +200,11 @@ class hoverPreviewPlugin {
     onPointerOver(event) {
         this.trackPointer(event);
 
-        const card = this.findCard(event.target);
+        // Not findCard(event.target): the web client draws a card's play button
+        // and other hover chrome in its own layer, on top of the card but not
+        // inside it, and entering the card there would look like entering the
+        // page.
+        const card = this.cardAt(this.pointerX, this.pointerY);
         if (!card) {
             // The pointer is over the page itself; pointerout has this case.
             return;
@@ -235,15 +239,43 @@ class hoverPreviewPlugin {
         }, LEAVE_GRACE_MS);
     }
 
-    // Where is the pointer really? elementFromPoint tells the truth even after
-    // the element that used to be under it was replaced.
+    // Where is the pointer really? Hit testing tells the truth even after the
+    // element that used to be under it was replaced.
     recheckHover() {
-        const card = this.findCard(document.elementFromPoint(this.pointerX, this.pointerY));
+        const card = this.cardAt(this.pointerX, this.pointerY);
         if (card === this.hoverCard) {
             return;
         }
 
         this.setHoverCard(card);
+    }
+
+    // The card under a point, which is not always the topmost element there: the
+    // play button, the action buttons and their tooltips are drawn over a card
+    // from a layer of their own, so the card is further down the stack.
+    cardAt(x, y) {
+        const stack = typeof document.elementsFromPoint === 'function'
+            ? document.elementsFromPoint(x, y)
+            : [document.elementFromPoint(x, y)];
+
+        for (const element of stack) {
+            const card = this.findCard(element);
+            if (card) {
+                return card;
+            }
+        }
+
+        // A layer large enough to cover the card leaves nothing of it in the
+        // stack. The pointer is still over the card it was over, so that one is
+        // kept until it moves out of its box.
+        if (this.hoverCard) {
+            const box = this.hoverCard.getBoundingClientRect();
+            if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
+                return this.hoverCard;
+            }
+        }
+
+        return null;
     }
 
     trackPointer(event) {
