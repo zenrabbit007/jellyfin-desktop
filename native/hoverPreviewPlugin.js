@@ -6,7 +6,7 @@
 // URL, which makes going back to a card of this session instant.
 // The reel takes a moment to cut, so the wait for the pointer to settle is
 // kept short: it only has to be long enough to be past a sweep over a card.
-const DWELL_MS = 300;
+const DWELL_MS = 150;
 // Sub-pixel jitter does not mean the pointer is moving.
 const MOVING_PX = 6;
 // Crossing the small gap between two cards must not tear the preview down and
@@ -15,11 +15,10 @@ const LEAVE_GRACE_MS = 120;
 // The worker answers every request it receives; a lost answer must not leave a
 // card stuck on the loading bar.
 const REQUEST_TIMEOUT_MS = 90000;
-// The first request only cuts the opening clips of the reel. Two of them are a
-// few seconds of video that arrive in a fraction of the time the whole reel
-// needs, which is what makes a heavy file feel responsive: the short reel is
-// shown and looped while the rest is still being cut.
-const PREFIX_CLIPS = 2;
+// The first request only cuts the opening clip of the reel. One seek is a sixth
+// of the work of the whole reel, which is what makes a heavy file feel
+// responsive: the single clip is looped while the rest is still being cut.
+const PREFIX_CLIPS = 1;
 // Reels are a few hundred KB; a handful of them is enough to make the grid feel
 // instant without holding the session's worth of video in memory.
 const CACHE_LIMIT = 8;
