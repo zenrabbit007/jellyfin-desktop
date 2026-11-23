@@ -58,6 +58,10 @@ public:
   /// resolution makes every seek several times as expensive.
   static Shape heavyShape();
 
+  /// Three clips of 2s, a six second reel, for a seek that costs so much that
+  /// the extra moments would not pay for themselves.
+  static Shape heavierShape();
+
   /// Picks the shape for a video stream; height or bitrate of 0 means unknown,
   /// which is treated as the normal case.
   static Shape shapeFor(qint64 height, qint64 bitrate);
@@ -98,12 +102,18 @@ public Q_SLOTS:
                 const QVariantList& chapterStartsMs, int maxClips, qint64 height, qint64 bitrate);
   void shutdown();
 
+  /// A single frame of the item, base64 encoded JPEG, to show while the reel is
+  /// being cut. atMs is where the reel starts, so the picture is the one the
+  /// reel opens with, and the two flow into each other instead of jumping.
+  void poster(quint64 id, const QString& cacheKey, const QString& url, qint64 atMs);
+
 Q_SIGNALS:
   /// A piece of the reel, base64 encoded WebM, in the order it has to be
   /// played. Every chunk but the last one ends on an element boundary, so the
   /// bytes received so far are a playable stream; last marks the end of the
   /// reel, after which the stream is complete.
   void chunk(quint64 id, const QString& cacheKey, const QString& data, bool last);
+  void posterReady(quint64 id, const QString& cacheKey, const QString& data);
   void failed(quint64 id, const QString& cacheKey, const QString& error);
 
 private:
@@ -116,6 +126,7 @@ private:
 
   bool isCancelled(quint64 id) const;
   bool readMediaInfo(quint64 id, const QString& url, MediaInfo& info, QString& error);
+  bool grabPoster(quint64 id, const QString& url, qint64 atMs, QByteArray& image, QString& error);
   bool encode(quint64 id, const QString& cacheKey, const QString& url, const QVector<Clip>& clips,
               QString& error);
   mpv_handle* createPlayer(QString& error);

@@ -1,6 +1,7 @@
 #include "PreviewReelWorker.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QTemporaryDir>
@@ -27,6 +28,9 @@ int vintLength(uchar first, int maxLength)
 // normal stream; the same thresholds the seek bar previews use.
 constexpr qint64 kHeavyHeight = 1440;
 constexpr qint64 kHeavyBitrate = 25000000;
+// Beyond this a seek decodes so much of the source that every extra clip shows.
+constexpr qint64 kHeavierHeight = 2160;
+constexpr qint64 kHeavierBitrate = 40000000;
 
 // The reel is a few hundred pixels wide, so the source is downscaled before it
 // reaches the encoder. "area" is a box filter: the cheapest sensible downscale,
@@ -39,6 +43,11 @@ constexpr int kProbeTimeoutMs = 20000;
 constexpr int kEncodeTimeoutMs = 45000;
 
 const QByteArray kEbmlMagic = QByteArrayLiteral("\x1A\x45\xDF\xA3");
+const QByteArray kJpegMagic = QByteArrayLiteral("\xFF\xD8");
+
+// A poster that has not arrived by then would only be a flash before the reel,
+// so it gives up and leaves the loading bar to do its job.
+constexpr int kPosterTimeoutMs = 8000;
 
 QString mpvErrorString(int error)
 {
@@ -77,8 +86,20 @@ PreviewReelWorker::Shape PreviewReelWorker::heavyShape()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+PreviewReelWorker::Shape PreviewReelWorker::heavierShape()
+{
+  // Six seconds in three seeks: on a 4K remux one clip costs about half a
+  // second before it reaches the encoder, and a fourth moment is not worth that
+  // wait when the preview is only watched for a moment anyway.
+  return Shape{ 2000, 3 };
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
 PreviewReelWorker::Shape PreviewReelWorker::shapeFor(qint64 height, qint64 bitrate)
 {
+  if (height >= kHeavierHeight || bitrate >= kHeavierBitrate)
+    return heavierShape();
+
   if (height >= kHeavyHeight || bitrate >= kHeavyBitrate)
     return heavyShape();
 
@@ -454,6 +475,157 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
 
   if (m_logTimings)
     qDebug() << "Highlight preview: request took" << request.elapsed() << "ms in total";
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+bool PreviewReelWorker::grabPoster(quint64 id, const QString& url, qint64 atMs, QByteArray& image,
+                                   QString& error)
+{
+  QTemporaryDir dir;
+  if (!dir.isValid()) {
+    error = tr("Could not create a directory for the preview picture");
+    return false;
+  }
+
+  mpv_handle* mpv = createPlayer(error);
+  if (!mpv)
+    return false;
+
+  // One frame, written straight out as a JPEG: mpv's image output is the
+  // cheapest way to get a picture without an encoder or a muxer in the way.
+  mpv_set_option_string(mpv, "vo", "image");
+  mpv_set_option_string(mpv, "vo-image-outdir", dir.path().toUtf8().constData());
+  mpv_set_option_string(mpv, "vo-image-format", "jpg");
+  mpv_set_option_string(mpv, "vo-image-options", "quality=82");
+  mpv_set_option_string(mpv, "frames", "1");
+  mpv_set_option_string(mpv, "untimed", "yes");
+  mpv_set_option_string(mpv, "hr-seek", "yes");
+  mpv_set_option_string(mpv, "vf", kScaleFilter);
+
+  int rc = mpv_initialize(mpv);
+  if (rc < 0) {
+    error = tr("Could not initialize the preview player: %1").arg(mpvErrorString(rc));
+    mpv_terminate_destroy(mpv);
+    return false;
+  }
+
+  mpv_request_log_messages(mpv, "error");
+
+  const QByteArray urlBytes = normalizeUrl(url).toUtf8();
+  const QByteArray options = QStringLiteral("start=%1,aid=no,sid=no,secondary-sid=no")
+                               .arg(seconds(atMs))
+                               .toUtf8();
+  const char* args[] = { "loadfile", urlBytes.constData(), "replace", "-1", options.constData(),
+                         nullptr };
+
+  rc = mpv_command(mpv, args);
+  if (rc < 0) {
+    error = tr("Could not open the video for the preview picture: %1").arg(mpvErrorString(rc));
+    mpv_terminate_destroy(mpv);
+    return false;
+  }
+
+  QElapsedTimer timer;
+  timer.start();
+
+  int loaded = 0;
+  QString lastLog;
+
+  while (timer.elapsed() < kPosterTimeoutMs) {
+    if (isCancelled(id)) {
+      error = tr("The preview picture was cancelled");
+      mpv_terminate_destroy(mpv);
+      return false;
+    }
+
+    mpv_event* event = mpv_wait_event(mpv, 0.05);
+
+    switch (event ? event->event_id : MPV_EVENT_NONE) {
+    case MPV_EVENT_FILE_LOADED:
+      ++loaded;
+      break;
+
+    case MPV_EVENT_END_FILE: {
+      const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
+      // The frame is out of the stream, which ends the playback on purpose.
+      if (endFile && endFile->reason == MPV_END_FILE_REASON_ERROR) {
+        error = lastLog.trimmed().isEmpty()
+                  ? tr("Could not read the video for the preview picture: %1")
+                      .arg(mpvErrorString(endFile->error))
+                  : lastLog.trimmed();
+        mpv_terminate_destroy(mpv);
+        return false;
+      }
+      break;
+    }
+
+    case MPV_EVENT_IDLE:
+      if (loaded > 0)
+        goto done;
+      break;
+
+    case MPV_EVENT_LOG_MESSAGE: {
+      const auto* message = static_cast<const mpv_event_log_message*>(event->data);
+      if (message && message->text)
+        lastLog = QString::fromUtf8(message->text);
+      break;
+    }
+
+    default:
+      break;
+    }
+  }
+
+done:
+  mpv_terminate_destroy(mpv);
+
+  const QStringList files = QDir(dir.path()).entryList(QDir::Files, QDir::Name);
+  if (files.isEmpty()) {
+    error = tr("The preview picture came out empty");
+    return false;
+  }
+
+  QFile file(dir.filePath(files.first()));
+  if (!file.open(QIODevice::ReadOnly)) {
+    error = tr("The preview picture was not written");
+    return false;
+  }
+
+  image = file.readAll();
+  if (!image.startsWith(kJpegMagic)) {
+    error = tr("The preview picture came out empty");
+    return false;
+  }
+
+  return true;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PreviewReelWorker::poster(quint64 id, const QString& cacheKey, const QString& url, qint64 atMs)
+{
+  if (atMs < 0 || isCancelled(id))
+    return;
+
+  QElapsedTimer timer;
+  timer.start();
+
+  QString error;
+  QByteArray image;
+  if (!grabPoster(id, url, atMs, image, error)) {
+    // The reel is on its way regardless; a missing picture is not an error the
+    // client has to handle.
+    if (m_logTimings)
+      qDebug() << "Highlight preview: no poster for" << cacheKey << error;
+    return;
+  }
+
+  if (isCancelled(id))
+    return;
+
+  if (m_logTimings)
+    qDebug() << "Highlight preview: poster for" << cacheKey << "in" << timer.elapsed() << "ms";
+
+  emit posterReady(id, cacheKey, QString::fromLatin1(image.toBase64()));
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

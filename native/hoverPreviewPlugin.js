@@ -36,6 +36,7 @@ const STYLE_ID = 'jmp-hover-preview-style';
 const OVERLAY_CLASS = 'jmp-hover-preview';
 const VISIBLE_CLASS = 'jmp-visible';
 const LOADING_CLASS = 'jmp-hover-preview-loading';
+const POSTER_CLASS = 'jmp-hover-poster';
 const STYLE = `
     .${OVERLAY_CLASS} {
         position: absolute;
@@ -55,11 +56,19 @@ const STYLE = `
         opacity: 1;
     }
 
-    .${OVERLAY_CLASS} video {
+    .${OVERLAY_CLASS} video,
+    .${OVERLAY_CLASS} img {
         display: block;
         width: 100%;
         height: 100%;
         object-fit: cover;
+    }
+
+    .${OVERLAY_CLASS} img {
+        position: absolute;
+        top: 0;
+        left: 0;
+        transition: opacity 220ms ease-out;
     }
 
     .${OVERLAY_CLASS}.${LOADING_CLASS}::after {
@@ -176,6 +185,9 @@ class hoverPreviewPlugin {
 
         this.api.previewReel.reelChunk.connect((cacheKey, data, last) => {
             this.onReelChunk(cacheKey, data, last);
+        });
+        this.api.previewReel.reelPoster.connect((cacheKey, data) => {
+            this.onReelPoster(cacheKey, data);
         });
         this.api.previewReel.reelFailed.connect((cacheKey, reason) => {
             this.onReelFailed(cacheKey, reason);
@@ -529,6 +541,7 @@ class hoverPreviewPlugin {
 
         this.watchPlayback();
         this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, 0, height, bitrate);
+        this.api.previewReel.requestPoster?.(cacheKey, url, durationMs, chapters, height, bitrate);
     }
 
     // The item the card stands for, already fetched by the web client for the
@@ -633,6 +646,47 @@ class hoverPreviewPlugin {
         }
     }
 
+    // One frame of the item, drawn while the reel is being cut. It is the same
+    // moment the reel opens with, so the reel takes over from it without a jump.
+    onReelPoster(cacheKey, data) {
+        if (cacheKey !== this.pendingKey || this.video) {
+            return;
+        }
+
+        const card = this.hoverCard;
+        if (!card || this.cardItem(card)?.key !== cacheKey) {
+            return;
+        }
+
+        const overlay = this.ensureOverlay(card);
+        overlay.classList.remove(LOADING_CLASS);
+        overlay.classList.add(VISIBLE_CLASS);
+
+        let poster = overlay.querySelector('img.' + POSTER_CLASS);
+        if (!poster) {
+            poster = document.createElement('img');
+            poster.className = POSTER_CLASS;
+            poster.alt = '';
+            overlay.appendChild(poster);
+        }
+
+        poster.src = 'data:image/jpeg;base64,' + data;
+
+        this.debug('Hover Preview: picture for ' + cacheKey + ' after '
+            + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms');
+    }
+
+    // The reel has its first frames: take the picture away under them.
+    hidePoster(overlay) {
+        const poster = overlay?.querySelector('img.' + POSTER_CLASS);
+        if (!poster) {
+            return;
+        }
+
+        poster.style.opacity = '0';
+        window.setTimeout(() => poster.remove(), 260);
+    }
+
     // Starts playing what has arrived so far. The reel is cut and handed over
     // element by element, so the opening clips are on screen while the rest of
     // it is still being encoded behind them.
@@ -656,6 +710,7 @@ class hoverPreviewPlugin {
         video.setAttribute('muted', '');
         video.setAttribute('playsinline', '');
         video.preload = 'auto';
+        video.style.position = 'relative';
         overlay?.appendChild(video);
 
         const player = {
@@ -779,6 +834,7 @@ class hoverPreviewPlugin {
             const reveal = () => {
                 if (this.streamPlayer === player) {
                     this.overlay?.classList.add(VISIBLE_CLASS);
+                    this.hidePoster(this.overlay);
                 }
             };
 
@@ -954,6 +1010,7 @@ class hoverPreviewPlugin {
         const video = this.video;
         const player = this.streamPlayer;
         const loading = this.overlay?.classList.contains(LOADING_CLASS) === true;
+        const poster = this.overlay?.querySelector('img.' + POSTER_CLASS) || null;
 
         // Forgetting the old overlay keeps it out of the way of the new one; the
         // video moves over on its own, the empty shell is dropped below.
@@ -967,6 +1024,8 @@ class hoverPreviewPlugin {
 
         if (video) {
             overlay.appendChild(video);
+        } else if (poster) {
+            overlay.appendChild(poster);
         }
 
         if (previous && previous !== overlay) {

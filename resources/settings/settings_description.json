@@ -362,7 +362,7 @@
       {
         "value": "hover_preview",
         "display_name": "Card Hover Previews",
-        "help": "Shows a silent, looping highlight reel when the pointer rests on a video card. The reel is cut on the fly from the item's stream: a handful of short clips are taken from different points of the video, so nothing has to be generated ahead of time. The first hover on a card reads a few seconds of the video per clip and takes a moment; after that the reel is reused for the session. Disable this if previews are slow or cause playback problems.",
+        "help": "Shows a silent, looping highlight reel when the pointer rests on a video card. The reel is cut on the fly from the item's stream: a handful of short clips are taken from different points of the video, so nothing has to be generated ahead of time. It starts playing while it is still being cut, and a frame of the video is shown in the meantime. A large or high bitrate video gets fewer clips because each one costs a seek; after the first hover the reel is reused for the session. Disable this if previews are slow or cause playback problems.",
         "default": true
       },
       {
