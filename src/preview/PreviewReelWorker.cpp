@@ -36,12 +36,18 @@ constexpr qint64 kHeavierBitrate = 40000000;
 // reaches the encoder. "area" is a box filter: the cheapest sensible downscale,
 // and it does not alias on the detail a 4K frame loses.
 //
-// The 8-bit format is not cosmetic. A 10-bit source (HDR, or any 4:2:2 "high"
-// stream) would otherwise reach libvpx as 10-bit and produce VP9 profile 2,
-// which the browser's decoder rejects: the video element then errors and every
-// piece of the reel after the first is refused, so those items never previewed
-// at all.
-const char* kScaleFilter = "lavfi=[scale='min(iw,480)':-2:flags=area,format=yuv420p]";
+// The pixel format and the range are not cosmetic: the browser's media stack
+// rejects the reel otherwise, and the hover preview then fails on exactly the
+// items whose stream is unusual.
+//
+// - A 10-bit source would reach libvpx as 10-bit and produce VP9 profile 2,
+//   which the decoder does not take; it needs 8-bit.
+// - A full-range source (yuvj420p, which is what most web-derived files and
+//   many encoders produce) would tag the reel as full range, and the decoder
+//   refuses that outright: "PIPELINE_ERROR_DECODE". Converting to limited range
+//   is also the correct way to show such a source.
+const char* kScaleFilter =
+  "lavfi=[scale='min(iw,480)':-2:flags=area:out_range=tv,format=yuv420p]";
 
 // A whole reel on a machine that is also decoding 4K needs room; these timeouts
 // only exist so a stalled stream cannot keep the worker forever.
