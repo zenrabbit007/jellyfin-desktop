@@ -22,6 +22,9 @@ const REQUEST_TIMEOUT_MS = 90000;
 // cutting everything again from a cold start. A reel that needs longer than this
 // is given up on, so a slow item cannot keep the worker busy for good.
 const KEEP_CUTTING_MS = 4000;
+// A card that failed once is not tried again for this long. One bad reel must
+// not cost the card its preview for the rest of the session.
+const RETRY_FAILED_MS = 60000;
 // The reel is appended to the video element piece by piece, and the pieces are
 // the ones the reel has to be played back as.
 const STREAM_MIME = 'video/webm; codecs="vp9"';
@@ -88,6 +91,19 @@ const STYLE = `
     }
 `;
 
+// The last events of the preview, kept in the page so a report of "it did not
+// work" can be traced after the fact without restarting the app.
+const LOG_LIMIT = 60;
+function remember(message) {
+    const log = window.__jmpHoverPreviewLog;
+    if (Array.isArray(log)) {
+        log.push(Math.round(window.performance?.now?.() ?? 0) + ' ' + message);
+        if (log.length > LOG_LIMIT) {
+            log.splice(0, log.length - LOG_LIMIT);
+        }
+    }
+}
+
 function isEnabled() {
     // Client Settings > Video > Card Hover Previews. Missing settings (older
     // configs) keep the feature on.
@@ -134,7 +150,8 @@ class hoverPreviewPlugin {
         // itemId -> promise of {durationMs, chapters}; the card already knows
         // the item, so the reel does not have to read it off the stream.
         this.infoCache = new Map();
-        this.failed = new Set();
+        // itemKey -> when its last attempt failed.
+        this.failed = new Map();
 
         this.hoverCard = null;
         this.previewCard = null;
@@ -166,9 +183,16 @@ class hoverPreviewPlugin {
     }
 
     debug(message) {
+        remember(message.replace('Hover Preview: ', ''));
         if (debugEnabled()) {
             console.info(message);
         }
+    }
+
+    // Recorded whether or not the debug setting is on: the ring buffer above is
+    // the only record of what happened before the pointer moved on.
+    note(message) {
+        remember(message);
     }
 
     async init() {
@@ -192,6 +216,10 @@ class hoverPreviewPlugin {
         this.api.previewReel.reelFailed.connect((cacheKey, reason) => {
             this.onReelFailed(cacheKey, reason);
         });
+
+        if (!Array.isArray(window.__jmpHoverPreviewLog)) {
+            window.__jmpHoverPreviewLog = [];
+        }
 
         injectStyle();
 
@@ -455,16 +483,24 @@ class hoverPreviewPlugin {
             if (this.video && this.previewCard && this.previewCard !== card) {
                 this.adoptCard(card);
             }
+
+            // The cut was given up on when the pointer left; this hover wants it
+            // after all, so it must not be cancelled a moment later.
+            if (this.pendingKey === item.key) {
+                this.clearCancelTimer();
+            }
+
             return;
         }
 
         const cached = this.cache.get(item.key);
         if (cached) {
+            this.note('cached replay ' + item.key);
             void this.playCached(card, item.key, cached);
             return;
         }
 
-        if (this.failed.has(item.key)) {
+        if (this.recentlyFailed(item.key)) {
             return;
         }
 
@@ -523,6 +559,7 @@ class hoverPreviewPlugin {
         const height = info ? info.height || 0 : 0;
         const bitrate = info ? info.bitrate || 0 : 0;
 
+        this.note('request ' + cacheKey);
         this.debug('Hover Preview: requesting the reel for ' + cacheKey);
 
         this.clearRequestTimer();
@@ -534,7 +571,8 @@ class hoverPreviewPlugin {
             this.requestTimer = undefined;
             this.pendingKey = null;
             this.pendingChunks = [];
-            this.failed.add(cacheKey);
+            this.markFailed(cacheKey);
+            this.note('timed out ' + cacheKey);
             console.warn('Hover Preview: the reel for ' + cacheKey + ' never finished');
             this.hidePreview();
         }, REQUEST_TIMEOUT_MS);
@@ -732,6 +770,16 @@ class hoverPreviewPlugin {
         this.streamPlayer = player;
         this.watchPlayback();
         this.keepLooping(video);
+
+        // Whatever the buffer reports, a reel that can play must be seen: a
+        // cached reel is appended in one go and there is no second chance to
+        // reveal it.
+        video.addEventListener('canplay', () => {
+            if (this.streamPlayer === player) {
+                this.overlay?.classList.add(VISIBLE_CLASS);
+                this.hidePoster(this.overlay);
+            }
+        });
 
         if (!this.canStream()) {
             // Without MediaSource the reel is played as one blob once it is
@@ -943,7 +991,8 @@ class hoverPreviewPlugin {
         this.pendingKey = null;
         this.pendingChunks = [];
         this.clearRequestTimer();
-        this.failed.add(cacheKey);
+        this.markFailed(cacheKey);
+        this.note('failed ' + cacheKey + ': ' + reason);
         console.warn('Hover Preview: could not build a reel for ' + cacheKey + ' after '
             + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms: ' + reason);
         this.hidePreview();
@@ -992,6 +1041,26 @@ class hoverPreviewPlugin {
                 play.catch(() => {});
             }
         });
+    }
+
+    markFailed(cacheKey) {
+        this.failed.set(cacheKey, window.performance?.now?.() ?? Date.now());
+    }
+
+    recentlyFailed(cacheKey) {
+        const at = this.failed.get(cacheKey);
+        if (at === undefined) {
+            return false;
+        }
+
+        const age = (window.performance?.now?.() ?? Date.now()) - at;
+        if (age < RETRY_FAILED_MS) {
+            return true;
+        }
+
+        // Long enough ago to be worth another try.
+        this.failed.delete(cacheKey);
+        return false;
     }
 
     store(cacheKey, reel) {
@@ -1077,6 +1146,10 @@ class hoverPreviewPlugin {
     }
 
     hidePreview() {
+        if (this.shownKey) {
+            this.note('hide ' + this.shownKey);
+        }
+
         this.removeVideo();
         this.removeOverlay();
         this.previewCard = null;
@@ -1180,8 +1253,22 @@ class hoverPreviewPlugin {
             return;
         }
 
+        const key = this.pendingKey;
         this.cancelTimer = window.setTimeout(() => {
             this.cancelTimer = undefined;
+
+            // Another card's cut took over in the meantime: this timer has
+            // nothing to do with it.
+            if (this.pendingKey !== key) {
+                return;
+            }
+
+            // Something wants the reel again -- the pointer came back to the
+            // card, or the reel made it onto the screen anyway.
+            if (this.shownKey === key || this.hoveredCard(key)) {
+                return;
+            }
+
             this.pendingKey = null;
             this.pendingChunks = [];
             this.api?.previewReel?.cancel?.();
