@@ -840,13 +840,24 @@ class hoverPreviewPlugin {
 
         const next = player.queue.shift();
         if (next) {
+            // A stream that has been closed cannot take data any more; the pieces
+            // are dropped and the reel is played as a file instead.
+            if (player.mediaSource?.readyState !== 'open') {
+                this.note('stream closed while appending ' + player.cacheKey);
+                player.broken = true;
+                player.queue = [];
+                player.ending = false;
+                return;
+            }
+
             player.sending = true;
+            player.lastBytes = next;
             try {
                 buffer.appendBuffer(next);
+                player.appended = (player.appended || 0) + next.length;
             } catch (error) {
                 player.sending = false;
-                console.warn('Hover Preview: could not append a piece of the reel', error);
-                this.onReelFailed(player.cacheKey, 'unplayable piece');
+                this.onAppendFailed(player, error);
             }
             return;
         }
@@ -866,6 +877,49 @@ class hoverPreviewPlugin {
             player.mediaSource.endOfStream();
         } catch (error) {
             // Already closed; the reel still plays what it has.
+        }
+    }
+
+    // The browser refused a piece. That is no reason to take the preview down:
+    // what is already buffered keeps playing, and the reel is still worth
+    // finishing so a later hover has the whole thing.
+    onAppendFailed(player, error) {
+        const ranges = [];
+        try {
+            const buffered = player.sourceBuffer?.buffered;
+            for (let index = 0; buffered && index < buffered.length; index++) {
+                ranges.push([Math.round(buffered.start(index) * 100) / 100,
+                    Math.round(buffered.end(index) * 100) / 100]);
+            }
+        } catch (caught) {
+            ranges.push('unreadable');
+        }
+
+        const name = error?.name || 'Error';
+        const message = error?.message || String(error);
+        const head = player.lastBytes
+            ? Array.from(player.lastBytes.slice(0, 4)).map((b) => b.toString(16).padStart(2, '0')).join(' ')
+            : '';
+        this.note('append failed ' + player.cacheKey + ' ' + name + ': ' + message);
+        console.warn('Hover Preview: could not append a piece of the reel (' + name + ': ' + message
+            + ') after ' + (player.appended || 0) + ' bytes, buffered ' + JSON.stringify(ranges)
+            + ', state ' + player.mediaSource?.readyState + ', piece ' + (player.lastBytes?.length || 0)
+            + 'B starting ' + head + ', started ' + player.started);
+
+        player.broken = true;
+        player.queue = [];
+        player.ending = false;
+
+        // Nothing playable yet: wait for the last piece and play the reel as one
+        // file instead.
+        if (!player.started && player.mediaSource) {
+            try {
+                if (player.mediaSource.readyState === 'open') {
+                    player.mediaSource.endOfStream();
+                }
+            } catch (caught) {
+                // Already closed.
+            }
         }
     }
 
@@ -958,9 +1012,15 @@ class hoverPreviewPlugin {
     // The last piece is in: nothing is left to append, so the stream is closed
     // and the reel keeps looping.
     finishReel(player, reel) {
+        // A reel that is playing keeps playing; its remaining pieces were
+        // dropped, and the file is kept for the next hover.
+        if (player.broken && player.started) {
+            return;
+        }
+
         // Not sourceBuffer: the MediaSource may not have opened yet when a short
         // reel is already complete, and the pieces still have to go through it.
-        if (!player.mediaSource) {
+        if (!player.mediaSource || player.broken) {
             // No MediaSource: this is the first moment the reel can be played.
             if (reel && this.streamPlayer === player) {
                 player.objectUrl = URL.createObjectURL(reel);
