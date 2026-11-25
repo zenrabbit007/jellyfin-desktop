@@ -774,6 +774,13 @@ class hoverPreviewPlugin {
         // Whatever the buffer reports, a reel that can play must be seen: a
         // cached reel is appended in one go and there is no second chance to
         // reveal it.
+        video.addEventListener('error', () => {
+            // Recorded here as well: the element can fail before any append
+            // notices, and its code names the kind of failure.
+            const media = video.error;
+            this.note('video error ' + cacheKey + ' ' + (media ? media.code + ': ' + media.message : 'unknown'));
+        });
+
         video.addEventListener('canplay', () => {
             if (this.streamPlayer === player) {
                 this.overlay?.classList.add(VISIBLE_CLASS);
@@ -900,11 +907,16 @@ class hoverPreviewPlugin {
         const head = player.lastBytes
             ? Array.from(player.lastBytes.slice(0, 4)).map((b) => b.toString(16).padStart(2, '0')).join(' ')
             : '';
-        this.note('append failed ' + player.cacheKey + ' ' + name + ': ' + message);
+        // The element's own error is the reason appendBuffer refuses; without it
+        // the exception only says "the element has an error".
+        const media = player.video?.error;
+        const elementError = media ? ('media error ' + media.code + ': ' + media.message) : 'no media error';
+
+        this.note('append failed ' + player.cacheKey + ' ' + name + ': ' + message + ' (' + elementError + ')');
         console.warn('Hover Preview: could not append a piece of the reel (' + name + ': ' + message
-            + ') after ' + (player.appended || 0) + ' bytes, buffered ' + JSON.stringify(ranges)
-            + ', state ' + player.mediaSource?.readyState + ', piece ' + (player.lastBytes?.length || 0)
-            + 'B starting ' + head + ', started ' + player.started);
+            + '; ' + elementError + ') after ' + (player.appended || 0) + ' bytes, buffered '
+            + JSON.stringify(ranges) + ', state ' + player.mediaSource?.readyState + ', piece '
+            + (player.lastBytes?.length || 0) + 'B starting ' + head + ', started ' + player.started);
 
         player.broken = true;
         player.queue = [];
