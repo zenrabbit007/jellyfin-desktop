@@ -380,7 +380,7 @@
       {
         "value": "preview_hwdec",
         "display_name": "Preview Hardware Decoding",
-        "help": "Decodes the preview reels with the GPU. This is much faster on large or high bitrate videos, but it opens a decoder of its own while the page is also using the GPU, which some graphics drivers do not handle well. Disable it if the page stops drawing or the app closes while hovering over cards. The change takes effect the next time the app starts.",
+        "help": "Decodes the hover preview reels with the GPU. This is what makes a reel of a 4K or high bitrate video cheap, since each clip starts with a seek that has to decode everything up to it. Software decoding still works and costs little on ordinary videos; it is noticeably slower on large remuxes. The change takes effect the next time the app starts.",
         "default": true
       },
       {
