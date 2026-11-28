@@ -56,6 +56,10 @@ public:
 public slots:
   void toggleFullscreen();
 
+  /// Writes the window geometry and the stored settings out, the same way the
+  /// application does when it is about to quit.
+  void saveGeometrySlot();
+
 signals:
   void fullScreenSwitched();
 
@@ -67,7 +71,6 @@ private slots:
   void onScreenDpiChanged(qreal dpi);
   void updateMainSectionSettings(const QVariantMap& values);
   void updateWindowState(bool saveGeo = true);
-  void saveGeometrySlot();
   void onZoomFactorChanged();
   void updateDebugInfo();
   void onShowDebugLayerChanged();

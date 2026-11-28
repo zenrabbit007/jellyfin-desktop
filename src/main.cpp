@@ -38,8 +38,11 @@
 #include "SignalManager.h"
 #endif
 
-#if defined(Q_OS_WIN) && defined(_M_X64)
+#if defined(Q_OS_WIN)
 #include <windows.h>
+#endif
+
+#if defined(Q_OS_WIN) && defined(_M_X64)
 #include <cstdio>
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -573,6 +576,31 @@ int main(int argc, char *argv[])
       // Initialize WindowManager with window reference
       WindowManager::Get().initializeWindow(window);
 
+#if defined(Q_OS_WIN)
+      // Closing the window is followed by Qt tearing down the OpenGL contexts
+      // that the window, Qt Quick and QtWebEngine share, and then by the
+      // process unloading them. The AMD OpenGL driver (atio6axx.dll) faults
+      // during that unload with an access violation, whatever the order the
+      // application does its own cleanup in, so the process dies with a crash
+      // report instead of exiting. The window state and the stored settings are
+      // written out here, the same way the application writes them on quit, and
+      // the process is ended before the teardown that the driver crashes in.
+      class ExitOnClose : public QObject {
+      public:
+        bool eventFilter(QObject* obj, QEvent* event) override {
+          if (event->type() == QEvent::Close) {
+            qDebug() << "close: writing state and ending the process";
+            WindowManager::Get().saveGeometrySlot();
+            Log::Cleanup();
+            TerminateProcess(GetCurrentProcess(), EXIT_SUCCESS);
+          }
+
+          return QObject::eventFilter(obj, event);
+        }
+      };
+      window->installEventFilter(new ExitOnClose());
+#endif
+
       // Handle other app focus by raising window
       QObject::connect(uniqueApp, &UniqueApplication::otherApplicationStarted, []() {
         WindowManager::Get().raiseWindow();
@@ -583,10 +611,17 @@ int main(int argc, char *argv[])
     // run our application
     int ret = app.exec();
 
+#if defined(Q_OS_WIN)
+    // Reached only when the event loop ends without the window being closed.
+    // The process is ended the same way, so the driver's unload cannot fault.
+    Log::Cleanup();
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(ret));
+#else
     delete uniqueApp;
     Globals::EngineDestroy();
 
     return ret;
+#endif
   }
   catch (FatalException& e)
   {
