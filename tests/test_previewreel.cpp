@@ -55,9 +55,7 @@ private slots:
   void testBuildsAReelFromTheStream();
   void testChunksEndOnElementBoundaries();
   void testVeryHeavySourcesGetAShorterReel();
-  void testPosterIsAFrameOfTheItem();
   void testComponentDeliversReel();
-  void testComponentDeliversPoster();
   void testUsesTheMetadataTheClientAlreadyHas();
   void testCapKeepsTheLeadingClips();
 };
@@ -275,34 +273,6 @@ void TestPreviewReel::testVeryHeavySourcesGetAShorterReel()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-void TestPreviewReel::testPosterIsAFrameOfTheItem()
-{
-  const QString media = QFINDTESTDATA("data/trickplay.mp4");
-  QVERIFY2(!media.isEmpty(), "Test video not found");
-
-  PreviewReelWorker worker(false, QString(), QString());
-  QSignalSpy posterSpy(&worker, &PreviewReelWorker::posterReady);
-
-  worker.setLatestRequest(1);
-  worker.poster(1, QStringLiteral("item|picture"), media, 1000);
-
-  QCOMPARE(posterSpy.count(), 1);
-  QCOMPARE(posterSpy.at(0).at(1).toString(), QStringLiteral("item|picture"));
-
-  const QByteArray image = QByteArray::fromBase64(posterSpy.at(0).at(2).toString().toLatin1());
-  QVERIFY2(image.startsWith(QByteArrayLiteral("\xFF\xD8")), "The picture is not a JPEG");
-  QVERIFY2(image.endsWith(QByteArrayLiteral("\xFF\xD9")), "The JPEG is not complete");
-  QVERIFY2(image.size() > 500, "The picture came out empty");
-
-  // A request that has been superseded is not answered at all.
-  PreviewReelWorker other(false, QString(), QString());
-  QSignalSpy otherSpy(&other, &PreviewReelWorker::posterReady);
-  other.setLatestRequest(7);
-  other.poster(6, QStringLiteral("item|stale"), media, 1000);
-  QCOMPARE(otherSpy.count(), 0);
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
 void TestPreviewReel::testChunksEndOnElementBoundaries()
 {
   // An EBML header, a Segment whose length is left open (as a streamed WebM
@@ -357,30 +327,6 @@ void TestPreviewReel::testComponentDeliversReel()
   }
 
   QVERIFY2(isWebM(reel), "The reel is not a WebM file");
-}
-
-void TestPreviewReel::testComponentDeliversPoster()
-{
-  const QString media = QFINDTESTDATA("data/trickplay.mp4");
-  QVERIFY2(!media.isEmpty(), "Test video not found");
-
-  PreviewReelComponent& component = PreviewReelComponent::Get();
-  QVERIFY(component.componentInitialize());
-
-  QSignalSpy posterSpy(&component, &PreviewReelComponent::reelPoster);
-
-  // The worker places the picture where the reel starts, so it needs the item's
-  // duration; without one nothing is drawn.
-  component.requestPoster(QStringLiteral("component|no-duration"), media, 0, {}, 0, 0);
-  QTest::qWait(300);
-  QCOMPARE(posterSpy.count(), 0);
-
-  component.requestPoster(QStringLiteral("component|poster"), media, 4000, {}, 0, 0);
-  QTRY_VERIFY_WITH_TIMEOUT(posterSpy.count() > 0, 30000);
-  QCOMPARE(posterSpy.at(0).at(0).toString(), QStringLiteral("component|poster"));
-
-  const QByteArray image = QByteArray::fromBase64(posterSpy.at(0).at(1).toString().toLatin1());
-  QVERIFY2(image.startsWith(QByteArrayLiteral("\xFF\xD8")), "The picture is not a JPEG");
 }
 
 void TestPreviewReel::testCapKeepsTheLeadingClips()

@@ -44,17 +44,6 @@ public:
                                const QVariantList& chapterStartsMs, int maxClips, qint64 height,
                                qint64 bitrate);
 
-  /// Asks for one frame of the item to show while the reel is being cut,
-  /// delivered through reelPoster(). It is drawn from the same moment the reel
-  /// opens with, so the picture and the reel flow into each other.
-  ///
-  /// The arguments are the ones requestReel() takes: the worker picks the first
-  /// clip exactly as it does for the reel and uses its start. Without a duration
-  /// there is nothing to place the picture on, and none is made.
-  Q_INVOKABLE void requestPoster(const QString& cacheKey, const QString& url, qint64 durationMs,
-                                 const QVariantList& chapterStartsMs, qint64 height,
-                                 qint64 bitrate);
-
   /// Drops the request that is being built, for example because the pointer
   /// left the card. A late answer for it is never delivered.
   Q_INVOKABLE void cancel();
@@ -65,29 +54,17 @@ Q_SIGNALS:
   /// already play from while the rest of the reel is still being cut; last
   /// marks the piece that completes it.
   void reelChunk(const QString& cacheKey, const QString& data, bool last);
-  /// data is a base64 encoded JPEG, one frame of the item at the moment its reel
-  /// starts with.
-  void reelPoster(const QString& cacheKey, const QString& data);
   void reelFailed(const QString& cacheKey, const QString& error);
 
 private:
   void ensureWorker();
-  void ensurePosterWorker();
   void onChunk(quint64 id, const QString& cacheKey, const QString& data, bool last);
-  void onPoster(quint64 id, const QString& cacheKey, const QString& data);
   void onFailed(quint64 id, const QString& cacheKey, const QString& error);
 
   QThread* m_thread = nullptr;
   PreviewReelWorker* m_worker = nullptr;
   quint64 m_nextRequestId = 0;
   quint64 m_latestRequestId = 0;
-
-  // The picture is drawn while the reel is being cut, so it needs an instance of
-  // its own: two mpv players, two threads.
-  QThread* m_posterThread = nullptr;
-  PreviewReelWorker* m_posterWorker = nullptr;
-  quint64 m_nextPosterId = 0;
-  quint64 m_latestPosterId = 0;
 };
 
 #endif // PREVIEWREELCOMPONENT_H
