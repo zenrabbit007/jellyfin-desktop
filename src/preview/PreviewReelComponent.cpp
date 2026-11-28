@@ -46,12 +46,18 @@ void PreviewReelComponent::ensureWorker()
 
   bool ignoreSslErrors = false;
   bool logTimings = false;
+  bool hardwareDecoding = true;
   QString caFile;
 
   // Settings are not available in every context (for example unit tests).
   if (SettingsComponent::Get().getSection(SETTINGS_SECTION_MAIN)) {
     ignoreSslErrors = SettingsComponent::Get().ignoreSSLErrors();
     logTimings = SettingsComponent::Get().value(SETTINGS_SECTION_VIDEO, "debug.hover_preview").toBool();
+
+    // A missing key (a configuration from before this setting existed) keeps
+    // hardware decoding on, which is what the reel is built for.
+    const QVariant decoding = SettingsComponent::Get().value(SETTINGS_SECTION_VIDEO, "preview_hwdec");
+    hardwareDecoding = decoding.isValid() ? decoding.toBool() : true;
 
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MAC)
     if (!ignoreSslErrors && SettingsComponent::Get().autodetectCertBundle())
@@ -60,7 +66,7 @@ void PreviewReelComponent::ensureWorker()
   }
 
   m_worker = new PreviewReelWorker(ignoreSslErrors, caFile, SystemComponent::Get().getUserAgent(),
-                                   logTimings);
+                                   logTimings, hardwareDecoding);
   m_worker->moveToThread(m_thread);
 
   connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);

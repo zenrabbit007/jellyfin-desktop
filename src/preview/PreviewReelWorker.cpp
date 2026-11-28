@@ -225,12 +225,14 @@ QVector<PreviewReelWorker::Clip> PreviewReelWorker::pickClips(qint64 durationMs,
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 PreviewReelWorker::PreviewReelWorker(bool ignoreSslErrors, const QString& caFile,
-                                     const QString& userAgent, bool logTimings, QObject* parent)
+                                     const QString& userAgent, bool logTimings,
+                                     bool hardwareDecoding, QObject* parent)
   : QObject(parent)
   , m_ignoreSslErrors(ignoreSslErrors)
   , m_caFile(caFile)
   , m_userAgent(userAgent)
   , m_logTimings(logTimings)
+  , m_hardwareDecoding(hardwareDecoding)
 {
 }
 
@@ -324,7 +326,7 @@ mpv_handle* PreviewReelWorker::createPlayer(QString& error)
   // and the encoder need, and the "safe" variant leaves codecs and devices
   // that are known to be broken on the software decoder. If no hardware
   // decoder is available mpv falls back to software decoding as before.
-  mpv_set_option_string(mpv, "hwdec", "auto-copy-safe");
+  mpv_set_option_string(mpv, "hwdec", m_hardwareDecoding ? "auto-copy-safe" : "no");
   // What is left is the software fallback: a reel is a few hundred pixels
   // wide, so it does not need the loop filter.
   mpv_set_option_string(mpv, "vd-lavc-skiploopfilter", "all");

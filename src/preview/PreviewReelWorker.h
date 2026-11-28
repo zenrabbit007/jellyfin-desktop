@@ -66,8 +66,14 @@ public:
   /// which is treated as the normal case.
   static Shape shapeFor(qint64 height, qint64 bitrate);
 
+  /// hardwareDecoding picks whether mpv decodes the source with a hardware
+  /// decoder. Copy-back decoding is several times faster on a heavy source,
+  /// but it creates a device of its own next to the ones the browser and the
+  /// player already hold, which is worth turning off on a system that does not
+  /// like that.
   explicit PreviewReelWorker(bool ignoreSslErrors, const QString& caFile, const QString& userAgent,
-                             bool logTimings = false, QObject* parent = nullptr);
+                             bool logTimings = false, bool hardwareDecoding = true,
+                             QObject* parent = nullptr);
   ~PreviewReelWorker() override;
 
   /// Picks the ranges worth showing.
@@ -130,6 +136,7 @@ private:
   QString m_caFile;
   QString m_userAgent;
   bool m_logTimings = false;
+  bool m_hardwareDecoding = true;
   std::atomic<quint64> m_latestId{ 0 };
   std::atomic<bool> m_shutdown{ false };
 };
