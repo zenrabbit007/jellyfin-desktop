@@ -833,6 +833,10 @@ class hoverPreviewPlugin {
         } catch (error) {
             // Already closed; the reel still plays what it has.
         }
+
+        // From here on the reel is whole and may be started over from its end,
+        // which is what the loop below does when the element stops short of it.
+        player.video.dataset.jmpComplete = '1';
     }
 
     // The browser refused a piece. That is no reason to take the preview down:
@@ -1036,17 +1040,22 @@ class hoverPreviewPlugin {
             if (video.dataset.jmpComplete !== '1') {
                 return;
             }
-            if (Number.isFinite(video.duration) && video.duration > 0) {
-                // The browser knows the length and loops on its own.
-                return;
-            }
 
+            // Where the reel really ends. The length the browser was told and
+            // the last frame it has do not always agree: a reel that stops a
+            // frame short of its own length leaves the element playing at the
+            // end without ever reaching it, and then neither the loop attribute
+            // nor the end of the media ever comes. Whichever is lower is the
+            // point to start over from.
+            let end = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
             const buffered = video.buffered;
-            if (!buffered.length) {
-                return;
+            if (buffered.length) {
+                const last = buffered.end(buffered.length - 1);
+                if (last > 0 && (!end || last < end)) {
+                    end = last;
+                }
             }
 
-            const end = buffered.end(buffered.length - 1);
             if (end > 0 && video.currentTime >= end - 0.12) {
                 video.currentTime = 0;
             }
