@@ -1,7 +1,6 @@
 #include "PreviewReelWorker.h"
 
 #include <QDebug>
-#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QTemporaryDir>
@@ -55,11 +54,6 @@ constexpr int kProbeTimeoutMs = 20000;
 constexpr int kEncodeTimeoutMs = 45000;
 
 const QByteArray kEbmlMagic = QByteArrayLiteral("\x1A\x45\xDF\xA3");
-const QByteArray kJpegMagic = QByteArrayLiteral("\xFF\xD8");
-
-// A poster that has not arrived by then would only be a flash before the reel,
-// so it gives up and leaves the loading bar to do its job.
-constexpr int kPosterTimeoutMs = 8000;
 
 QString mpvErrorString(int error)
 {
@@ -322,6 +316,18 @@ mpv_handle* PreviewReelWorker::createPlayer(QString& error)
   mpv_set_option_string(mpv, "cache", "no");
   mpv_set_option_string(mpv, "demuxer-readahead-secs", "1");
   mpv_set_option_string(mpv, "demuxer-max-bytes", "16MiB");
+  // Hardware decoding is off by default in mpv, and the software decoder is
+  // what a reel waits on: a clip begins at a seek, and reaching it means
+  // decoding every frame since the previous keyframe, which on a 4K HEVC
+  // source is seconds of work per clip before the first byte is even encoded.
+  // Copy-back mode keeps the frames in system memory, which the image output
+  // and the encoder need, and the "safe" variant leaves codecs and devices
+  // that are known to be broken on the software decoder. If no hardware
+  // decoder is available mpv falls back to software decoding as before.
+  mpv_set_option_string(mpv, "hwdec", "auto-copy-safe");
+  // What is left is the software fallback: a reel is a few hundred pixels
+  // wide, so it does not need the loop filter.
+  mpv_set_option_string(mpv, "vd-lavc-skiploopfilter", "all");
   mpv_set_option_string(mpv, "msg-level", "all=error");
   applyNetworkOptions(mpv);
 
@@ -476,6 +482,16 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
     return;
   }
 
+  if (m_logTimings) {
+    QStringList ranges;
+    for (const Clip& clip : clips) {
+      ranges << QStringLiteral("%1@%2s").arg(seconds(clip.lengthMs), seconds(clip.startMs));
+    }
+
+    qDebug() << "Highlight preview:" << cacheKey << info.durationMs << "ms at" << height << "px,"
+             << bitrate << "bps ->" << clips.size() << "clips" << ranges.join(QStringLiteral(", "));
+  }
+
   if (!encode(id, cacheKey, url, clips, error)) {
     // A newer hover superseded this one; its result would be thrown away anyway.
     if (isCancelled(id))
@@ -490,160 +506,16 @@ void PreviewReelWorker::generate(quint64 id, const QString& cacheKey, const QStr
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-bool PreviewReelWorker::grabPoster(quint64 id, const QString& url, qint64 atMs, QByteArray& image,
-                                   QString& error)
-{
-  QTemporaryDir dir;
-  if (!dir.isValid()) {
-    error = tr("Could not create a directory for the preview picture");
-    return false;
-  }
-
-  mpv_handle* mpv = createPlayer(error);
-  if (!mpv)
-    return false;
-
-  // One frame, written straight out as a JPEG: mpv's image output is the
-  // cheapest way to get a picture without an encoder or a muxer in the way.
-  mpv_set_option_string(mpv, "vo", "image");
-  mpv_set_option_string(mpv, "vo-image-outdir", dir.path().toUtf8().constData());
-  mpv_set_option_string(mpv, "vo-image-format", "jpg");
-  mpv_set_option_string(mpv, "vo-image-options", "quality=82");
-  mpv_set_option_string(mpv, "frames", "1");
-  mpv_set_option_string(mpv, "untimed", "yes");
-  mpv_set_option_string(mpv, "hr-seek", "yes");
-  mpv_set_option_string(mpv, "vf", kScaleFilter);
-
-  int rc = mpv_initialize(mpv);
-  if (rc < 0) {
-    error = tr("Could not initialize the preview player: %1").arg(mpvErrorString(rc));
-    mpv_terminate_destroy(mpv);
-    return false;
-  }
-
-  mpv_request_log_messages(mpv, "error");
-
-  const QByteArray urlBytes = normalizeUrl(url).toUtf8();
-  const QByteArray options = QStringLiteral("start=%1,aid=no,sid=no,secondary-sid=no")
-                               .arg(seconds(atMs))
-                               .toUtf8();
-  const char* args[] = { "loadfile", urlBytes.constData(), "replace", "-1", options.constData(),
-                         nullptr };
-
-  rc = mpv_command(mpv, args);
-  if (rc < 0) {
-    error = tr("Could not open the video for the preview picture: %1").arg(mpvErrorString(rc));
-    mpv_terminate_destroy(mpv);
-    return false;
-  }
-
-  QElapsedTimer timer;
-  timer.start();
-
-  int loaded = 0;
-  QString lastLog;
-
-  while (timer.elapsed() < kPosterTimeoutMs) {
-    if (isCancelled(id)) {
-      error = tr("The preview picture was cancelled");
-      mpv_terminate_destroy(mpv);
-      return false;
-    }
-
-    mpv_event* event = mpv_wait_event(mpv, 0.05);
-
-    switch (event ? event->event_id : MPV_EVENT_NONE) {
-    case MPV_EVENT_FILE_LOADED:
-      ++loaded;
-      break;
-
-    case MPV_EVENT_END_FILE: {
-      const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
-      // The frame is out of the stream, which ends the playback on purpose.
-      if (endFile && endFile->reason == MPV_END_FILE_REASON_ERROR) {
-        error = lastLog.trimmed().isEmpty()
-                  ? tr("Could not read the video for the preview picture: %1")
-                      .arg(mpvErrorString(endFile->error))
-                  : lastLog.trimmed();
-        mpv_terminate_destroy(mpv);
-        return false;
-      }
-      break;
-    }
-
-    case MPV_EVENT_IDLE:
-      if (loaded > 0)
-        goto done;
-      break;
-
-    case MPV_EVENT_LOG_MESSAGE: {
-      const auto* message = static_cast<const mpv_event_log_message*>(event->data);
-      if (message && message->text)
-        lastLog = QString::fromUtf8(message->text);
-      break;
-    }
-
-    default:
-      break;
-    }
-  }
-
-done:
-  mpv_terminate_destroy(mpv);
-
-  const QStringList files = QDir(dir.path()).entryList(QDir::Files, QDir::Name);
-  if (files.isEmpty()) {
-    error = tr("The preview picture came out empty");
-    return false;
-  }
-
-  QFile file(dir.filePath(files.first()));
-  if (!file.open(QIODevice::ReadOnly)) {
-    error = tr("The preview picture was not written");
-    return false;
-  }
-
-  image = file.readAll();
-  if (!image.startsWith(kJpegMagic)) {
-    error = tr("The preview picture came out empty");
-    return false;
-  }
-
-  return true;
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelWorker::poster(quint64 id, const QString& cacheKey, const QString& url, qint64 atMs)
-{
-  if (atMs < 0 || isCancelled(id))
-    return;
-
-  QElapsedTimer timer;
-  timer.start();
-
-  QString error;
-  QByteArray image;
-  if (!grabPoster(id, url, atMs, image, error)) {
-    // The reel is on its way regardless; a missing picture is not an error the
-    // client has to handle.
-    if (m_logTimings)
-      qDebug() << "Highlight preview: no poster for" << cacheKey << error;
-    return;
-  }
-
-  if (isCancelled(id))
-    return;
-
-  if (m_logTimings)
-    qDebug() << "Highlight preview: poster for" << cacheKey << "in" << timer.elapsed() << "ms";
-
-  emit posterReady(id, cacheKey, QString::fromLatin1(image.toBase64()));
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
 bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QString& url,
                                const QVector<Clip>& clips, QString& error)
 {
+  // Time spent here is time the pointer waits: creating the player, opening the
+  // stream and the first seek are all in it.
+  QElapsedTimer timer;
+  timer.start();
+  if (m_logTimings)
+    qDebug() << "Highlight preview: cutting" << cacheKey;
+
   QTemporaryDir dir;
   if (!dir.isValid()) {
     error = tr("Could not create a directory for the highlight preview");
@@ -664,14 +536,23 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
   // every packet instead of holding the whole reel back in a 256KB buffer until
   // the file is closed. That is what makes the opening clips playable while the
   // rest is still being encoded.
-  mpv_set_option_string(mpv, "ofopts", "live=1,flush_packets=1");
+  //
+  // The clusters are the unit the browser can play from, and the muxer holds
+  // 5 seconds of them by default: the reel's opening frames only reached the
+  // card once the first whole clip had been encoded. A quarter of a second of
+  // each is handed over as soon as it exists instead.
+  mpv_set_option_string(mpv, "ofopts",
+                        "live=1,flush_packets=1,cluster_time_limit=250");
   // VP9 in WebM is the one codec the browser is guaranteed to decode (the
   // proprietary ones are not part of Qt WebEngine's ffmpeg). Every common mpv
   // build includes libvpx; a build without it fails with the encoder's error.
   mpv_set_option_string(mpv, "ovc", "libvpx-vp9");
   // The reel is a few hundred pixels wide and only has to look alive while the
-  // pointer rests on a card, so the encoder takes its fastest settings.
-  mpv_set_option_string(mpv, "ovcopts", "deadline=realtime,cpu-used=8,crf=33");
+  // pointer rests on a card, so the encoder takes its fastest settings. VP9
+  // only spreads a frame over several threads with row multi-threading on,
+  // and the encoder is what holds the first clip back on a fast machine.
+  mpv_set_option_string(mpv, "ovcopts",
+                        "deadline=realtime,cpu-used=8,crf=33,row-mt=1");
   // Encode as fast as the machine allows instead of in real time.
   mpv_set_option_string(mpv, "untimed", "yes");
   mpv_set_option_string(mpv, "hr-seek", "yes");
@@ -684,7 +565,18 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
     return false;
   }
 
+  if (m_logTimings)
+    qDebug() << "Highlight preview: player ready in" << timer.elapsed() << "ms for" << cacheKey;
+
   mpv_request_log_messages(mpv, "error");
+
+  // The decoder that ends up being used, taken from the property changes: by
+  // the time the reel is done mpv no longer answers for it, and whether
+  // hardware decoding engaged is the first thing to look at when a reel is
+  // slow.
+  QString decoder;
+  if (m_logTimings)
+    mpv_observe_property(mpv, 0, "hwdec-current", MPV_FORMAT_STRING);
 
   // The ranges become playlist entries. The first one replaces the (empty)
   // playlist, the rest are appended before it can finish playing.
@@ -723,6 +615,10 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
   qint64 sentBytes = 0;
   QByteArray firstChunk;
 
+  // The opening clip reaching the browser is what the pointer rests on the card
+  // for, so its arrival is timed from the start of the cut.
+  bool firstChunkLogged = false;
+
   auto readNewBytes = [&]() {
     if (!file.isOpen() && !file.open(QIODevice::ReadOnly))
       return;
@@ -747,15 +643,19 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
     const QByteArray data = pending.left(complete);
     pending.remove(0, complete);
 
-    if (firstChunk.isEmpty() && !data.isEmpty())
+    if (firstChunk.isEmpty() && !data.isEmpty()) {
       firstChunk = data;
+
+      if (m_logTimings && !firstChunkLogged) {
+        firstChunkLogged = true;
+        qDebug() << "Highlight preview: first" << data.size() << "bytes for" << cacheKey << "after"
+                 << timer.elapsed() << "ms";
+      }
+    }
 
     sentBytes += data.size();
     emit chunk(id, cacheKey, QString::fromLatin1(data.toBase64()), last);
   };
-
-  QElapsedTimer timer;
-  timer.start();
 
   int finished = 0;
   int loaded = 0;
@@ -764,8 +664,14 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
 
   while (!done && timer.elapsed() < kEncodeTimeoutMs) {
     if (isCancelled(id)) {
+      const qint64 cutting = timer.elapsed();
       error = tr("The highlight preview was cancelled");
       mpv_terminate_destroy(mpv);
+
+      if (m_logTimings) {
+        qDebug() << "Highlight preview: cancelled" << cacheKey << "after" << cutting
+                 << "ms, teardown took" << (timer.elapsed() - cutting) << "ms";
+      }
       return false;
     }
 
@@ -776,6 +682,10 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
     switch (event ? event->event_id : MPV_EVENT_NONE) {
     case MPV_EVENT_FILE_LOADED:
       ++loaded;
+
+      if (m_logTimings && loaded == 1) {
+        qDebug() << "Highlight preview: stream opened in" << timer.elapsed() << "ms for" << cacheKey;
+      }
       break;
 
     case MPV_EVENT_END_FILE: {
@@ -792,6 +702,11 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
 
       if (++finished >= clips.size())
         done = true;
+
+      if (m_logTimings) {
+        qDebug() << "Highlight preview: clip" << finished << "of" << clips.size() << "done after"
+                 << timer.elapsed() << "ms";
+      }
       break;
     }
 
@@ -801,6 +716,17 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
       if (loaded > 0)
         done = true;
       break;
+
+    case MPV_EVENT_PROPERTY_CHANGE: {
+      const auto* change = static_cast<const mpv_event_property*>(event->data);
+      if (change && change->name && qstrcmp(change->name, "hwdec-current") == 0
+          && change->format == MPV_FORMAT_STRING && change->data) {
+        const char* name = *static_cast<char**>(change->data);
+        if (name)
+          decoder = QString::fromUtf8(name);
+      }
+      break;
+    }
 
     case MPV_EVENT_LOG_MESSAGE: {
       const auto* message = static_cast<const mpv_event_log_message*>(event->data);
@@ -840,7 +766,7 @@ bool PreviewReelWorker::encode(quint64 id, const QString& cacheKey, const QStrin
 
   if (m_logTimings) {
     qDebug() << "Highlight preview:" << clips.size() << "clips," << sentBytes << "bytes in"
-             << timer.elapsed() << "ms";
+             << timer.elapsed() << "ms, decoder:" << decoder;
   }
 
   return true;

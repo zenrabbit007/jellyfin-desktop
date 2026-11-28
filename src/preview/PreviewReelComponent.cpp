@@ -18,20 +18,14 @@ PreviewReelComponent::PreviewReelComponent(QObject* parent)
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 PreviewReelComponent::~PreviewReelComponent()
 {
-  for (PreviewReelWorker* worker : { m_worker, m_posterWorker }) {
-    if (!worker)
-      continue;
-
-    worker->requestShutdown();
-    QMetaObject::invokeMethod(worker, "shutdown", Qt::BlockingQueuedConnection);
+  if (m_worker) {
+    m_worker->requestShutdown();
+    QMetaObject::invokeMethod(m_worker, "shutdown", Qt::BlockingQueuedConnection);
   }
 
-  for (QThread* thread : { m_thread, m_posterThread }) {
-    if (!thread)
-      continue;
-
-    thread->quit();
-    thread->wait();
+  if (m_thread) {
+    m_thread->quit();
+    m_thread->wait();
   }
 }
 
@@ -77,43 +71,6 @@ void PreviewReelComponent::ensureWorker()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelComponent::ensurePosterWorker()
-{
-  if (m_posterWorker)
-    return;
-
-  ensureWorker();
-
-  m_posterThread = new QThread(this);
-  m_posterThread->setObjectName(QStringLiteral("PreviewPosterWorker"));
-
-  // The same configuration as the reel worker: same SSL and certificate
-  // handling, same requests on the same streams.
-  bool ignoreSslErrors = false;
-  bool logTimings = false;
-  QString caFile;
-
-  if (SettingsComponent::Get().getSection(SETTINGS_SECTION_MAIN)) {
-    ignoreSslErrors = SettingsComponent::Get().ignoreSSLErrors();
-    logTimings = SettingsComponent::Get().value(SETTINGS_SECTION_VIDEO, "debug.hover_preview").toBool();
-
-#if !defined(Q_OS_WIN) && !defined(Q_OS_MAC)
-    if (!ignoreSslErrors && SettingsComponent::Get().autodetectCertBundle())
-      caFile = SettingsComponent::Get().detectCertBundlePath();
-#endif
-  }
-
-  m_posterWorker = new PreviewReelWorker(ignoreSslErrors, caFile, SystemComponent::Get().getUserAgent(),
-                                         logTimings);
-  m_posterWorker->moveToThread(m_posterThread);
-
-  connect(m_posterThread, &QThread::finished, m_posterWorker, &QObject::deleteLater);
-  connect(m_posterWorker, &PreviewReelWorker::posterReady, this, &PreviewReelComponent::onPoster);
-
-  m_posterThread->start();
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
 void PreviewReelComponent::requestReel(const QString& cacheKey, const QString& url,
                                        qint64 durationMs, const QVariantList& chapterStartsMs,
                                        int maxClips, qint64 height, qint64 bitrate)
@@ -142,64 +99,12 @@ void PreviewReelComponent::requestReel(const QString& cacheKey, const QString& u
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelComponent::requestPoster(const QString& cacheKey, const QString& url,
-                                         qint64 durationMs, const QVariantList& chapterStartsMs,
-                                         qint64 height, qint64 bitrate)
-{
-  // Without a duration the worker cannot tell where the reel will start, and a
-  // picture of the wrong moment would only flicker before the reel.
-  if (cacheKey.isEmpty() || url.isEmpty() || durationMs <= 0)
-    return;
-
-  ensurePosterWorker();
-
-  const quint64 id = ++m_nextPosterId;
-  m_latestPosterId = id;
-  m_posterWorker->setLatestRequest(id);
-
-  // The first clip of the reel is where the picture has to come from.
-  const PreviewReelWorker::Shape shape = PreviewReelWorker::shapeFor(height, bitrate);
-  QVector<qint64> chapters;
-  for (const QVariant& value : chapterStartsMs) {
-    bool ok = false;
-    const qint64 start = value.toLongLong(&ok);
-    if (ok)
-      chapters.append(start);
-  }
-
-  const QVector<PreviewReelWorker::Clip> clips =
-    PreviewReelWorker::pickClips(durationMs, chapters, shape);
-  if (clips.isEmpty())
-    return;
-
-  QMetaObject::invokeMethod(m_posterWorker, "poster", Qt::QueuedConnection,
-                            Q_ARG(quint64, id),
-                            Q_ARG(QString, cacheKey),
-                            Q_ARG(QString, url),
-                            Q_ARG(qint64, clips.first().startMs));
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
 void PreviewReelComponent::cancel()
 {
   if (m_worker) {
     m_latestRequestId = 0;
     m_worker->setLatestRequest(0);
   }
-
-  if (m_posterWorker) {
-    m_latestPosterId = 0;
-    m_posterWorker->setLatestRequest(0);
-  }
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-void PreviewReelComponent::onPoster(quint64 id, const QString& cacheKey, const QString& data)
-{
-  if (id != m_latestPosterId)
-    return;
-
-  emit reelPoster(cacheKey, data);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

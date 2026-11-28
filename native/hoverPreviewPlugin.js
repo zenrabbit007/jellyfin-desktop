@@ -39,7 +39,6 @@ const STYLE_ID = 'jmp-hover-preview-style';
 const OVERLAY_CLASS = 'jmp-hover-preview';
 const VISIBLE_CLASS = 'jmp-visible';
 const LOADING_CLASS = 'jmp-hover-preview-loading';
-const POSTER_CLASS = 'jmp-hover-poster';
 const STYLE = `
     .${OVERLAY_CLASS} {
         position: absolute;
@@ -59,19 +58,11 @@ const STYLE = `
         opacity: 1;
     }
 
-    .${OVERLAY_CLASS} video,
-    .${OVERLAY_CLASS} img {
+    .${OVERLAY_CLASS} video {
         display: block;
         width: 100%;
         height: 100%;
         object-fit: cover;
-    }
-
-    .${OVERLAY_CLASS} img {
-        position: absolute;
-        top: 0;
-        left: 0;
-        transition: opacity 220ms ease-out;
     }
 
     .${OVERLAY_CLASS}.${LOADING_CLASS}::after {
@@ -209,9 +200,6 @@ class hoverPreviewPlugin {
 
         this.api.previewReel.reelChunk.connect((cacheKey, data, last) => {
             this.onReelChunk(cacheKey, data, last);
-        });
-        this.api.previewReel.reelPoster.connect((cacheKey, data) => {
-            this.onReelPoster(cacheKey, data);
         });
         this.api.previewReel.reelFailed.connect((cacheKey, reason) => {
             this.onReelFailed(cacheKey, reason);
@@ -579,7 +567,6 @@ class hoverPreviewPlugin {
 
         this.watchPlayback();
         this.api.previewReel.requestReel(cacheKey, url, durationMs, chapters, 0, height, bitrate);
-        this.api.previewReel.requestPoster?.(cacheKey, url, durationMs, chapters, height, bitrate);
     }
 
     // The item the card stands for, already fetched by the web client for the
@@ -604,22 +591,24 @@ class hoverPreviewPlugin {
         const api = window.ApiClient;
         const userId = api?.getCurrentUserId?.();
         if (!api?.getUrl || !userId) {
+            this.debug('metadata for ' + itemId + ' skipped: ' + (api?.getUrl ? 'no user id' : 'no api client'));
             return null;
         }
 
-        const token = typeof api.accessToken === 'function' ? api.accessToken() : api.accessToken;
-        const headers = token ? { 'X-Emby-Token': token } : {};
+        const url = api.getUrl('Users/' + userId + '/Items/' + itemId,
+            { Fields: 'Chapters,MediaSources' });
 
         try {
-            const response = await fetch(api.getUrl('Users/' + userId + '/Items/' + itemId,
-                { Fields: 'Chapters,MediaSources' }), { headers, credentials: 'same-origin' });
-            if (!response?.ok) {
-                return null;
-            }
+            // Through the web client's own request path: it signs the request
+            // with the session, which a plain fetch of the URL does not, and an
+            // unsigned one is refused with 401.
+            const item = api.ajax
+                ? await api.ajax({ type: 'GET', url, dataType: 'json' })
+                : await (await fetch(url, { credentials: 'same-origin' })).json();
 
-            const item = await response.json();
             const ticks = item?.RunTimeTicks || 0;
             if (!ticks) {
+                this.debug('metadata for ' + itemId + ' has no runtime');
                 return null;
             }
 
@@ -640,6 +629,7 @@ class hoverPreviewPlugin {
                 bitrate: video?.BitRate || source?.Bitrate || 0
             };
         } catch (error) {
+            this.debug('metadata for ' + itemId + ' failed: ' + error);
             return null;
         }
     }
@@ -682,47 +672,6 @@ class hoverPreviewPlugin {
         if (last) {
             this.finishReel(player, reel);
         }
-    }
-
-    // One frame of the item, drawn while the reel is being cut. It is the same
-    // moment the reel opens with, so the reel takes over from it without a jump.
-    onReelPoster(cacheKey, data) {
-        if (cacheKey !== this.pendingKey || this.video) {
-            return;
-        }
-
-        const card = this.hoverCard;
-        if (!card || this.cardItem(card)?.key !== cacheKey) {
-            return;
-        }
-
-        const overlay = this.ensureOverlay(card);
-        overlay.classList.remove(LOADING_CLASS);
-        overlay.classList.add(VISIBLE_CLASS);
-
-        let poster = overlay.querySelector('img.' + POSTER_CLASS);
-        if (!poster) {
-            poster = document.createElement('img');
-            poster.className = POSTER_CLASS;
-            poster.alt = '';
-            overlay.appendChild(poster);
-        }
-
-        poster.src = 'data:image/jpeg;base64,' + data;
-
-        this.debug('Hover Preview: picture for ' + cacheKey + ' after '
-            + Math.round((window.performance?.now?.() ?? 0) - this.requestStartedAt) + ' ms');
-    }
-
-    // The reel has its first frames: take the picture away under them.
-    hidePoster(overlay) {
-        const poster = overlay?.querySelector('img.' + POSTER_CLASS);
-        if (!poster) {
-            return;
-        }
-
-        poster.style.opacity = '0';
-        window.setTimeout(() => poster.remove(), 260);
     }
 
     // Starts playing what has arrived so far. The reel is cut and handed over
@@ -784,7 +733,6 @@ class hoverPreviewPlugin {
         video.addEventListener('canplay', () => {
             if (this.streamPlayer === player) {
                 this.overlay?.classList.add(VISIBLE_CLASS);
-                this.hidePoster(this.overlay);
             }
         });
 
@@ -948,7 +896,6 @@ class hoverPreviewPlugin {
             const reveal = () => {
                 if (this.streamPlayer === player) {
                     this.overlay?.classList.add(VISIBLE_CLASS);
-                    this.hidePoster(this.overlay);
                 }
             };
 
@@ -1151,7 +1098,6 @@ class hoverPreviewPlugin {
         const video = this.video;
         const player = this.streamPlayer;
         const loading = this.overlay?.classList.contains(LOADING_CLASS) === true;
-        const poster = this.overlay?.querySelector('img.' + POSTER_CLASS) || null;
 
         // Forgetting the old overlay keeps it out of the way of the new one; the
         // video moves over on its own, the empty shell is dropped below.
@@ -1165,8 +1111,6 @@ class hoverPreviewPlugin {
 
         if (video) {
             overlay.appendChild(video);
-        } else if (poster) {
-            overlay.appendChild(poster);
         }
 
         if (previous && previous !== overlay) {
