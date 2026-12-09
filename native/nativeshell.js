@@ -41,6 +41,50 @@ const plugins = getPlugins();
 let autoLogoutTimer;
 let playbackActive = false;
 
+// The web client hides the OSD a few seconds after the last pointer movement.
+// Over native video those controls sit on top of the picture, so shorten the
+// client's own hide timer while playing. That timer is internal to the web
+// client, hence the setTimeout interception below.
+const OSD_HIDE_TIMEOUT_MS = 1000;
+const OSD_HIDE_TIMER_CHECK_MS = 8000;
+
+let osdHideTimerSeen = false;
+let osdHideTimerCheck;
+
+function isOsdHideCallback(callback) {
+    if (typeof callback !== 'function') {
+        return false;
+    }
+
+    try {
+        // The OSD hide callback is the only timer that uses this class.
+        return Function.prototype.toString.call(callback).includes('osdHeader-hidden');
+    } catch {
+        return false;
+    }
+}
+
+function warnIfOsdHideTimerUnknown() {
+    if (osdHideTimerSeen || !playbackActive) {
+        return;
+    }
+
+    console.warn('OSD hide timer not recognised; the web client default timeout is used');
+}
+
+const originalSetTimeout = window.setTimeout;
+
+window.setTimeout = function (callback, timeout, ...args) {
+    if (timeout > OSD_HIDE_TIMEOUT_MS && isOsdHideCallback(callback)) {
+        osdHideTimerSeen = true;
+        if (playbackActive) {
+            timeout = OSD_HIDE_TIMEOUT_MS;
+        }
+    }
+
+    return originalSetTimeout.call(window, callback, timeout, ...args);
+};
+
 function resetAutoLogoutTimer() {
     clearTimeout(autoLogoutTimer);
     if (playbackActive) {
@@ -59,6 +103,10 @@ function resetAutoLogoutTimer() {
 
 function setPlaybackActive(active) {
     playbackActive = active;
+    clearTimeout(osdHideTimerCheck);
+    if (active) {
+        osdHideTimerCheck = setTimeout(warnIfOsdHideTimerUnknown, OSD_HIDE_TIMER_CHECK_MS);
+    }
     resetAutoLogoutTimer();
 }
 
