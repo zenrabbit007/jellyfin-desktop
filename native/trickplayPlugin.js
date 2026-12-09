@@ -24,6 +24,10 @@ const HEAVY_HOVER_REQUEST_DELAY_MS = 260;
 // The keyframe frame is already on screen, so the exact one is only worth its
 // own seek once the pointer has settled on the position.
 const REFINE_DELAY_MS = 300;
+// A preview is exact when the frame was taken this close to the pointer. The
+// native worker uses the same tolerance before it reuses a cached frame for a
+// different position inside the same bucket.
+const EXACT_MATCH_MS = 100;
 // At or above these the stream is expensive enough that the extra frames around
 // the pointer cost more than they save.
 const HEAVY_HEIGHT = 1440;
@@ -166,6 +170,7 @@ class trickplayPlugin {
         this.prefetchTimer = undefined;
         this.hoverTimer = undefined;
         this.refineTimer = undefined;
+        this.exactRequest = null;
         this.warnedNoInfo = false;
         this.loggedFailures = new Set();
         this.loggedItem = null;
@@ -568,10 +573,15 @@ class trickplayPlugin {
         if (cached) {
             this.renderThumbnail(slider, bubble, info, positionMs, cached);
 
-            if (cached.final === false) {
-                // This frame came from the keyframe before the position. Ask
-                // for the exact one now that the pointer came to rest here.
-                this.scheduleRefine(info, bucket, key);
+            // One entry covers a whole bucket, so an exact frame that settled on
+            // an earlier spot of it is the wrong frame for the pointer here.
+            const stale = Math.abs((cached.positionMs ?? bucket) - positionMs) > EXACT_MATCH_MS;
+
+            if (cached.final === false || stale) {
+                // This frame came from the keyframe before the position, or from
+                // a spot the pointer has left. Ask for the exact frame under the
+                // pointer now that the pointer came to rest here.
+                this.scheduleRefine(key);
             } else {
                 this.schedulePrefetch(info, bucket);
             }
@@ -589,7 +599,7 @@ class trickplayPlugin {
             this.renderDefaultBubble(slider, bubble, value, positionMs);
         }
 
-        this.scheduleHoverRequest(info, bucket, key);
+        this.scheduleHoverRequest(info, key);
         return true;
     }
 
@@ -617,7 +627,7 @@ class trickplayPlugin {
         return rendered;
     }
 
-    scheduleHoverRequest(info, bucket, key) {
+    scheduleHoverRequest(info, key) {
         // The preview follows the pointer instead of waiting for it to stop:
         // the timer is not pushed back on every move, so a request goes out at
         // this interval for wherever the pointer is by then. One request is in
@@ -643,11 +653,11 @@ class trickplayPlugin {
             // The cheap keyframe frame is asked for first. The exact frame
             // decodes from that keyframe to the position -- a whole GOP on a
             // 4K stream -- and is only worth it once the pointer stops.
-            this.requestThumbnail(info, bucket, key, false, false);
+            this.requestThumbnail(this.hover.info, this.hover.positionMs, key, false, false);
         }, info.heavy ? HEAVY_HOVER_REQUEST_DELAY_MS : HOVER_REQUEST_DELAY_MS);
     }
 
-    scheduleRefine(info, bucket, key) {
+    scheduleRefine(key) {
         this.cancelRefine();
 
         // The exact frame for this position could not be produced before, so
@@ -664,12 +674,25 @@ class trickplayPlugin {
                 return;
             }
 
+            // The pointer can move inside a bucket while the timer runs: the
+            // exact frame belongs under the pointer, not at the bucket boundary.
+            const positionMs = this.hover.positionMs;
             const cached = this.cache.get(key);
-            if (cached && cached.final !== false) {
+            const current = cached && cached.final !== false
+                && Math.abs(cached.positionMs - positionMs) <= EXACT_MATCH_MS;
+
+            if (current) {
                 return;
             }
 
-            this.requestThumbnail(info, bucket, key, false, true);
+            // A stream whose timestamps do not line up leaves the exact frame a
+            // little before the position, so the same seek is never asked twice.
+            if (this.exactRequest?.key === key && this.exactRequest.positionMs === positionMs) {
+                return;
+            }
+            this.exactRequest = { key, positionMs };
+
+            this.requestThumbnail(this.hover.info, positionMs, key, false, true);
         }, REFINE_DELAY_MS);
     }
 
@@ -920,7 +943,7 @@ class trickplayPlugin {
         this.requestThumbnail(next.info, next.bucket, next.key, true);
     }
 
-    requestThumbnail(info, bucket, key, background, refine = !background) {
+    requestThumbnail(info, positionMs, key, background, refine = !background) {
         // A worker that cannot read this item would otherwise be asked again
         // for every bucket the pointer crosses.
         if (this.failedItems.has(info.cacheKey)) {
@@ -931,12 +954,14 @@ class trickplayPlugin {
             if (this.cache.has(key) || this.pending.has(key)) {
                 return;
             }
-            this.dispatchThumbnail(info, bucket, key, true, false);
+            this.dispatchThumbnail(info, positionMs, key, true, false);
             return;
         }
 
+        // A refine is only asked for when the cached frame is not the frame
+        // under the pointer, so it has to be allowed to replace it.
         const cached = this.cache.get(key);
-        if (cached && cached.final !== false) {
+        if (cached && cached.final !== false && !refine) {
             return;
         }
 
@@ -978,15 +1003,15 @@ class trickplayPlugin {
 
         if (this.loggedRequestItem !== info.cacheKey) {
             this.loggedRequestItem = info.cacheKey;
-            this.debug('Trickplay Preview: requesting a frame at ' + formatTime(bucket));
+            this.debug('Trickplay Preview: requesting a frame at ' + formatTime(positionMs));
         }
 
         this.lastRequestedKey = key;
         this.inFlight = { itemKey: info.cacheKey, key, startedAt: performance.now() };
-        this.dispatchThumbnail(info, bucket, key, false, refine);
+        this.dispatchThumbnail(info, positionMs, key, false, refine);
     }
 
-    dispatchThumbnail(info, bucket, key, background, refine) {
+    dispatchThumbnail(info, positionMs, key, background, refine) {
         const timer = window.setTimeout(() => {
             this.pending.delete(key);
             if (this.inFlight?.key === key) {
@@ -998,7 +1023,7 @@ class trickplayPlugin {
         this.pending.set(key, { timer, background });
 
         try {
-            this.api.trickplay.requestThumbnail(info.url, bucket, REQUEST_WIDTH, key, refine);
+            this.api.trickplay.requestThumbnail(info.url, positionMs, REQUEST_WIDTH, key, refine);
         } catch (error) {
             console.error('Trickplay Preview: request failed', error);
             window.clearTimeout(timer);
@@ -1024,7 +1049,7 @@ class trickplayPlugin {
             return;
         }
 
-        this.requestThumbnail(hover.info, splitKey(hover.key).bucket, hover.key, false, false);
+        this.requestThumbnail(hover.info, hover.positionMs, hover.key, false, false);
     }
 
     onThumbnailReady(cacheKey, dataUrl, width, height, finalFrame, framePositionMs) {
@@ -1054,7 +1079,7 @@ class trickplayPlugin {
 
             if (this.hover?.key === cacheKey) {
                 this.refreshBubble();
-                this.scheduleRefine(this.hover.info, bucket, cacheKey);
+                this.scheduleRefine(cacheKey);
             } else {
                 this.requestHoveredThumbnail();
                 this.pumpPrefetch();
@@ -1073,6 +1098,14 @@ class trickplayPlugin {
         const hover = this.hover;
         if (hover && hover.key === cacheKey) {
             this.refreshBubble();
+
+            // A cached frame from another spot in this bucket answered the
+            // request, so the pointer still needs the frame under it.
+            const landed = framePositionMs ?? hover.positionMs;
+            if (Math.abs(landed - hover.positionMs) > EXACT_MATCH_MS) {
+                this.scheduleRefine(cacheKey);
+                return;
+            }
 
             // The pointer stopped here, so warm up the frames around it.
             this.schedulePrefetch(hover.info, bucket);

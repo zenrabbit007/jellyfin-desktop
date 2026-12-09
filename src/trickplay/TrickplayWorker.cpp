@@ -577,16 +577,15 @@ void TrickplayWorker::generate(quint64 id, const QString& url, qint64 positionMs
   bool haveCheapFrame = false;
 
   if (const Thumbnail* cached = m_cache.object(cacheKey)) {
-    if (cached->finalFrame) {
-      emit ready(id, cacheKey, dataUrl(cached->jpeg), cached->width, cached->height, true,
-                 cached->positionMs);
-      return;
-    }
+    // One entry covers a whole seek bar bucket, so an exact frame only answers a
+    // request for a position this close to where it was taken. Anything else is
+    // the wrong frame for the click that follows, and gets a new exact seek.
+    const bool reusable = !refine
+      || (cached->finalFrame && qAbs(cached->positionMs - positionMs) <= kRefineToleranceMs);
 
-    // The cheap frame is all a background request asked for, and it is here.
-    if (!refine) {
-      emit ready(id, cacheKey, dataUrl(cached->jpeg), cached->width, cached->height, false,
-                 cached->positionMs);
+    if (reusable) {
+      emit ready(id, cacheKey, dataUrl(cached->jpeg), cached->width, cached->height,
+                 cached->finalFrame, cached->positionMs);
       return;
     }
 

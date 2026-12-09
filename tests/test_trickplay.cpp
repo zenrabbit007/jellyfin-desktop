@@ -73,6 +73,7 @@ private slots:
   void testKeyframeFrameArrivesFirst();
   void testSpeculativeRequestStopsAtTheKeyframe();
   void testRefineReusesTheCachedKeyframeFrame();
+  void testCachedFrameIsNotReusedForAnotherPosition();
   void testBrokenStreamIsRememberedPerUrl();
   void testTempDirStaysPrivate();
   void testComponentDeliversThumbnail();
@@ -318,6 +319,49 @@ void TestTrickplay::testRefineReusesTheCachedKeyframeFrame()
   QCOMPARE(readySpy.count(), 1);
   QCOMPARE(readySpy.at(0).at(5).toBool(), true);
   QCOMPARE(readySpy.at(0).at(6).toLongLong(), 2500LL);
+}
+
+void TestTrickplay::testCachedFrameIsNotReusedForAnotherPosition()
+{
+  // A frame from the other end of a seek bar bucket is the wrong frame for the
+  // click that follows, so it must not be answered from memory.
+  const QString media = QFINDTESTDATA("data/trickplay-colors.mp4");
+  QVERIFY2(!media.isEmpty(), "Colour test video not found");
+
+  TrickplayWorker worker(false, QString(), QString());
+  QSignalSpy readySpy(&worker, &TrickplayWorker::ready);
+  QSignalSpy failedSpy(&worker, &TrickplayWorker::failed);
+
+  const QString key = QStringLiteral("colour|shared");
+
+  worker.setLatestRequest(1);
+  worker.generate(1, media, 500, 160, key, true);
+  const QList<QVariant> first = frameAtRequestedPosition(readySpy);
+  QVERIFY(!first.isEmpty());
+  const QImage firstImage = decodeThumbnail(first.at(2).toString());
+  QVERIFY(!firstImage.isNull());
+  QCOMPARE(dominantColor(firstImage.scaled(1, 1).pixelColor(0, 0)), 'r');
+
+  readySpy.clear();
+  worker.setLatestRequest(2);
+  worker.generate(2, media, 2500, 160, key, true);
+
+  QCOMPARE(failedSpy.count(), 0);
+  QCOMPARE(readySpy.count(), 1);
+  QCOMPARE(readySpy.at(0).at(5).toBool(), true);
+  QCOMPARE(readySpy.at(0).at(6).toLongLong(), 2500LL);
+
+  const QImage image = decodeThumbnail(readySpy.at(0).at(2).toString());
+  QVERIFY(!image.isNull());
+  QCOMPARE(dominantColor(image.scaled(1, 1).pixelColor(0, 0)), 'b');
+
+  // The position that is cached is still answered from memory.
+  const QString second = readySpy.at(0).at(2).toString();
+  readySpy.clear();
+  worker.setLatestRequest(3);
+  worker.generate(3, media, 2500, 160, key, true);
+  QCOMPARE(readySpy.count(), 1);
+  QCOMPARE(readySpy.at(0).at(2).toString(), second);
 }
 
 void TestTrickplay::testBrokenStreamIsRememberedPerUrl(){
