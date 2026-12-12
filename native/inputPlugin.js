@@ -81,6 +81,7 @@ const PAGE_NAV_CLASS = 'jmp-page-nav';
 const PAGE_NAV_HOST_CLASS = 'jmp-page-nav-host';
 const PAGE_NAV_BODY_CLASS = 'jmp-has-page-nav';
 const PAGINATION_HIDDEN_ATTR = 'data-jmp-pagination-hidden';
+const FEED_RESTORING_BODY_CLASS = 'jmp-feed-restoring';
 const DEFAULT_LIBRARY_PAGE_SIZE = 100;
 // The navigator moves in 100-item steps whatever the grid holds, so a library
 // that is loaded whole is still walkable page by page.
@@ -420,6 +421,14 @@ function injectPagePickerStyle() {
         }
 
         .libraryPage.jmp-feed-restoring .itemsContainer {
+            visibility: hidden;
+        }
+
+        /* Until the remembered band is on screen the navigator only knows the
+           first band, so it is hidden with the grid instead of naming page 1. */
+        body.${FEED_RESTORING_BODY_CLASS} .${PAGE_NAV_CLASS},
+        body.${FEED_RESTORING_BODY_CLASS} .MuiToolbar-root.padded-left .MuiChip-root,
+        body.${FEED_RESTORING_BODY_CLASS} .MuiToolbar-root.padded-left .MuiButtonGroup-root {
             visibility: hidden;
         }
     `;
@@ -1512,14 +1521,13 @@ function playVideosFromLibrary(event, playbackManager) {
 // re-render plus a scroll jump — and so is asking for a large library at once:
 // the first paint has to build a card for every item.
 //
-// So the feed takes the grid over. The client's own container stays in the
-// document, hidden, as the thing that knows what a card looks like and which
-// band is rendered; the list the reader scrolls is ours, built from copies of
-// those cards, one band at a time. Spacers stand in for everything that is not
-// mounted, so the document is as tall as the whole library while only a few
-// hundred cards exist. Because the list is ours, the band the client is pointed
-// at is the band holding the reader's remembered position — the first band of
-// the library is only ever fetched if the reader scrolls up to it.
+// So the feed keeps the band the client rendered and appends the neighbouring
+// bands to it, a band at a time, as the reader approaches an edge of what is
+// mounted. Spacers stand in for everything that is not mounted, so the document
+// is as tall as the whole library while only a few hundred cards exist. The
+// client always stays pointed at its own first band — the top of the page is
+// React's, and nothing trims it — so a reader who returns to a library is
+// scrolled down to where they left it after that first band renders.
 const INFINITE_SCROLL_LOG = true;
 // The band the client renders by itself, and the size of every band the feed
 // asks for.
@@ -3058,6 +3066,7 @@ function syncFeedReveal() {
         for (const other of document.querySelectorAll('.libraryPage')) {
             other.classList.remove('jmp-feed-restoring');
         }
+        document.body.classList.remove(FEED_RESTORING_BODY_CLASS);
         feedReveal = { page: null, libraryId: null, hideUntil: 0 };
         return false;
     }
@@ -3080,6 +3089,14 @@ function syncFeedReveal() {
     const restored = libraryPosition.id === libraryId && libraryPosition.restored;
     const waiting = saved !== null && !restored && Date.now() < feedReveal.hideUntil;
     page.classList.toggle('jmp-feed-restoring', waiting);
+    if (waiting) {
+        document.body.classList.add(FEED_RESTORING_BODY_CLASS);
+    } else if (document.body.classList.contains(FEED_RESTORING_BODY_CLASS)) {
+        // Name the page from the band that is now on screen before the
+        // navigator appears, or it would come back with the first band's label.
+        updatePageNavLabel();
+        document.body.classList.remove(FEED_RESTORING_BODY_CLASS);
+    }
     return waiting;
 }
 })();
