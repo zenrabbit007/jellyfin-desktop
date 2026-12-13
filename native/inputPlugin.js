@@ -2186,7 +2186,10 @@ function feedUpdate() {
         return;
     }
 
-    if (index < feed.windowStart || index >= feed.windowEnd) {
+    // The client's own band is mounted from `base`, while `windowStart` is the
+    // end of it, so the reader can be inside a band the feed did not append.
+    const mountedStart = Math.min(feed.base, feed.windowStart);
+    if (index < mountedStart || index >= feed.windowEnd) {
         // The reader is in a part of the list that is not mounted, which happens
         // when they scroll faster than the bands load or into a trimmed region.
         // Show the band that holds them rather than extending from the edge.
