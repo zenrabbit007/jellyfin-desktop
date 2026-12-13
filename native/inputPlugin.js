@@ -1093,13 +1093,87 @@ function refreshMusicVideosLibraryOnReturn() {
     advanceMusicVideosLibraryPageOnReturn(pendingReturn);
 }
 
+function findActiveLibraryCard(itemId) {
+    const page = getActiveLibraryPage();
+    const container = page ? findCardsContainer(page) : null;
+    if (!container || !itemId) {
+        return null;
+    }
+    return container.querySelector(
+        `.card[data-id="${CSS.escape(itemId)}"], .listItem[data-id="${CSS.escape(itemId)}"]`
+    );
+}
+
+function focusActiveLibraryCard(itemId, scroll = true) {
+    const card = findActiveLibraryCard(itemId);
+    if (!card) {
+        return false;
+    }
+    if (!card.hasAttribute('tabindex')) {
+        card.setAttribute('tabindex', '-1');
+    }
+    card.focus({ preventScroll: true });
+    if (scroll) {
+        card.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+    return true;
+}
+
+// The library view takes the focus for itself when it opens, and it can render
+// the grid again after the route changed, so the card is focused once more
+// after that.
+function keepPlayingItemFocused(itemId, attempts = 3) {
+    if (!itemId || attempts <= 0) {
+        return;
+    }
+    window.setTimeout(() => {
+        if (document.activeElement !== findActiveLibraryCard(itemId)) {
+            focusActiveLibraryCard(itemId, false);
+        }
+        keepPlayingItemFocused(itemId, attempts - 1);
+    }, 400);
+}
+
+// The grid holds only the bands around where the reader was reading, so the
+// playing item is usually not on it. The feed can show the band that holds it.
+async function revealPlayingItem(pendingReturn) {
+    if (focusActiveLibraryCard(pendingReturn.itemId)) {
+        return true;
+    }
+    if (!Number.isInteger(pendingReturn.itemIndex)) {
+        return false;
+    }
+    if (!scrollToLibraryIndex(pendingReturn.itemIndex) &&
+        !(await feedJumpTo(pendingReturn.itemIndex))) {
+        return false;
+    }
+    return focusActiveLibraryCard(pendingReturn.itemId);
+}
+
+// Coming back to a library should keep showing the item that is playing, not
+// the position the reader left, so that is where the library opens next time.
+function pinLibraryPosition(index) {
+    if (!Number.isInteger(index)) {
+        return;
+    }
+    const libraryId = getCurrentLibraryId();
+    libraryPosition = { id: libraryId, restored: true, target: null, jumping: false };
+    lastSavedPositionIndex = index;
+    lastSavedPositionAt = Date.now();
+    try {
+        window.localStorage.setItem(LIBRARY_POSITION_PREFIX + libraryId, String(index));
+    } catch {
+        // Remembering the position is a convenience; never let it matter.
+    }
+}
+
 function advanceMusicVideosLibraryPageOnReturn(pendingReturn) {
     if (pendingReturn !== pendingMusicVideoReturn || pendingReturn.pageCheckScheduled) {
         return;
     }
 
     pendingReturn.pageCheckScheduled = true;
-    window.setTimeout(() => {
+    window.setTimeout(async () => {
         pendingReturn.pageCheckScheduled = false;
         const currentRoute = window.location.hash;
         const routeParams = new URLSearchParams(currentRoute.split('?')[1] || '');
@@ -1109,16 +1183,15 @@ function advanceMusicVideosLibraryPageOnReturn(pendingReturn) {
         }
 
         const visibleRange = getVisiblePageRange();
-        if (visibleRange?.startIndex === pendingReturn.startIndex) {
-            const activeCard = Array.from(document.querySelectorAll('.card[data-id], .listItem[data-id]'))
-                .find(card => card.getAttribute('data-id') === pendingReturn.itemId);
-            if (activeCard) {
-                if (!activeCard.hasAttribute('tabindex')) {
-                    activeCard.setAttribute('tabindex', '-1');
-                }
-                activeCard.focus();
-                activeCard.scrollIntoView({ block: 'center', inline: 'nearest' });
-            }
+        let revealed = false;
+        try {
+            revealed = await revealPlayingItem(pendingReturn);
+        } catch (error) {
+            console.error('Input Plugin: Could not reveal the playing Music Video:', error);
+        }
+        if (revealed) {
+            pinLibraryPosition(pendingReturn.itemIndex);
+            keepPlayingItemFocused(pendingReturn.itemId);
             pendingMusicVideoReturn = null;
             return;
         }
@@ -1132,7 +1205,9 @@ function advanceMusicVideosLibraryPageOnReturn(pendingReturn) {
             return;
         }
 
-        if (visibleRange && !pendingReturn.pageChangeRequested) {
+        // Only a library the client still pages itself needs its own buttons;
+        // the feed reaches any item by loading its band.
+        if (!libraryFeed && visibleRange && !pendingReturn.pageChangeRequested) {
             const isPreviousPage = visibleRange.startIndex > pendingReturn.startIndex;
             const expectedLabel = isPreviousPage ? 'Previous' : 'Next';
             const paginationButton = Array.from(document.querySelectorAll('button'))
@@ -1187,7 +1262,7 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
                 }
                 Object.assign(librarySettings, parsedSettings);
             }
-            librarySettings.StartIndex = pendingAdvance.pageStartIndex;
+            librarySettings.StartIndex = pendingAdvance.baseIndex;
             window.localStorage.setItem(settingsKey, JSON.stringify(librarySettings));
             window.dispatchEvent(new CustomEvent('local-storage', {
                 detail: { key: settingsKey }
@@ -1196,6 +1271,7 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
                 libraryId: pendingAdvance.libraryId,
                 libraryRoute: pendingAdvance.libraryRoute,
                 itemId: pendingAdvance.itemId,
+                itemIndex: pendingAdvance.itemIndex,
                 startIndex: librarySettings.StartIndex,
                 pageChecks: 0,
                 pageCheckScheduled: false,
@@ -1207,8 +1283,8 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
     }
 
     const nextItemIndex = pendingAdvance.itemIndex + 1;
-    const pageOffset = nextItemIndex - pendingAdvance.pageStartIndex;
-    const queueMusicVideo = (nextId, pageStartIndex, pageItemIds) => {
+    const pageOffset = nextItemIndex - pendingAdvance.baseIndex;
+    const queueMusicVideo = (nextId, baseIndex, pageItemIds) => {
         if (!nextId) {
             return;
         }
@@ -1217,7 +1293,7 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
             ...pendingAdvance,
             itemId: nextId,
             itemIndex: nextItemIndex,
-            pageStartIndex,
+            baseIndex,
             pageItemIds
         };
         pendingMusicVideoPageAdvance = nextAdvance;
@@ -1235,7 +1311,7 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
     if (pageOffset >= 0 && pageOffset < pendingAdvance.pageItemIds.length) {
         queueMusicVideo(
             pendingAdvance.pageItemIds[pageOffset],
-            pendingAdvance.pageStartIndex,
+            pendingAdvance.baseIndex,
             pendingAdvance.pageItemIds
         ).catch(error => {
             console.error('Input Plugin: Failed to queue the following Music Video:', error);
@@ -1243,7 +1319,7 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
         return;
     }
 
-    const nextPageStartIndex = pendingAdvance.pageStartIndex + pendingAdvance.pageItemIds.length;
+    const nextPageStartIndex = pendingAdvance.baseIndex + pendingAdvance.pageItemIds.length;
     const pageAnchorId = pendingAdvance.pageItemIds[pendingAdvance.pageItemIds.length - 1];
     Promise.resolve()
         .then(() => playbackManager.getItemsForPlayback(
@@ -1344,12 +1420,16 @@ function playVideosFromLibrary(event, playbackManager) {
         ? getVisiblePageRange()
         : null;
     const pageStartIndex = visiblePageRange?.startIndex ?? (Number(librarySettings.StartIndex) || 0);
+    // The feed can leave the grid holding a band that does not start at the
+    // client's page, so the first card's own index is the base.
+    const firstCardIndex = Number(siblingCards[0]?.dataset.jmpIndex);
+    const baseIndex = Number.isInteger(firstCardIndex) ? firstCardIndex : pageStartIndex;
     const musicVideosPageSize = siblingCards.length;
     const musicVideoPageItemIds = Array.from(
         siblingCards,
         sibling => sibling.getAttribute('data-id')
     );
-    const musicVideoCurrentIndex = pageStartIndex + cardIndex;
+    const musicVideoCurrentIndex = baseIndex + cardIndex;
     if (isMusicVideosPage && nextVideoId) {
         musicVideoNextIndex = musicVideoCurrentIndex + 1;
     }
@@ -1431,6 +1511,7 @@ function playVideosFromLibrary(event, playbackManager) {
             libraryId,
             libraryRoute: window.location.hash,
             itemId,
+            itemIndex: musicVideoCurrentIndex,
             startIndex: pageStartIndex,
             pageChecks: 0,
             pageCheckScheduled: false,
@@ -1452,7 +1533,7 @@ function playVideosFromLibrary(event, playbackManager) {
                     libraryId,
                     itemIndex: musicVideoNextIndex,
                     pageSize: musicVideosPageSize,
-                    pageStartIndex: musicVideoNextPageIds ? musicVideoNextIndex : pageStartIndex,
+                    baseIndex: musicVideoNextPageIds ? musicVideoNextIndex : baseIndex,
                     pageItemIds: musicVideoNextPageIds || musicVideoPageItemIds,
                     librarySettings,
                     serverId,
