@@ -87,6 +87,43 @@ const DEFAULT_LIBRARY_PAGE_SIZE = 100;
 // that is loaded whole is still walkable page by page.
 const LIBRARY_NAV_STEP = 100;
 
+// How many cards the grid lays out side by side, or 0 when it cannot be told.
+function getLibraryColumnCount() {
+    const page = getActiveLibraryPage();
+    if (!page) {
+        return 0;
+    }
+    if (libraryFeed?.page === page && libraryFeed.columns > 1) {
+        return libraryFeed.columns;
+    }
+    const cards = getContainerCards(findCardsContainer(page))
+        .filter(card => card.dataset.jmpFeed !== 'true');
+    if (cards.length < 2) {
+        return 0;
+    }
+    const top = cards[0].getBoundingClientRect().top;
+    let columns = 0;
+    for (const card of cards) {
+        if (Math.abs(card.getBoundingClientRect().top - top) >= 2) {
+            break;
+        }
+        columns++;
+    }
+    return columns;
+}
+
+// A page has to start on a row: the list scrolls to the row holding the page's
+// first item, and the row is named after its first item, so a step that lands
+// mid-row makes a jump come back one page short and the arrows stop moving.
+// Whole rows keep the step and the label saying the same thing.
+function getLibraryNavStep() {
+    const columns = getLibraryColumnCount();
+    if (columns < 2) {
+        return LIBRARY_NAV_STEP;
+    }
+    return Math.max(1, Math.round(LIBRARY_NAV_STEP / columns)) * columns;
+}
+
 let pagePickerOverlay = null;
 let pagePickerState = null;
 let pagePickerTriggerObserver = null;
@@ -134,16 +171,15 @@ function getPagePickerState(trigger) {
         return null;
     }
 
-    const pageSize = LIBRARY_NAV_STEP;
+    const pageSize = getLibraryNavStep();
     const totalPages = Math.ceil(visibleRange.total / pageSize);
     if (totalPages < 2) {
         return null;
     }
 
-    // Where the reader is, not which page the client last asked for. A page
-    // boundary rarely falls on a row boundary, so right after a jump the row
-    // under the middle of the window can belong to the page before the one that
-    // was asked for; the jump itself is what the label has to name.
+    // Where the reader is, not which page the client last asked for. The step is
+    // whole rows, so the page under the reader and the page a jump asked for are
+    // the same; the jump anchor only covers the moment before the scroll lands.
     const jumped = navAnchor && Date.now() < navAnchor.until ? navAnchor.index : null;
     const anchorIndex = jumped ?? getVisibleLibraryIndex() ?? visibleRange.startIndex;
     const currentPage = Math.min(totalPages, Math.floor(anchorIndex / pageSize) + 1);
@@ -1848,6 +1884,27 @@ function feedClonesTop(feed) {
         (feed.topSpacerRows || 0) * feed.rowHeight;
 }
 
+// Where the copies really begin and how tall their rows are. They are cloned
+// from the client's card but not laid out by it, so their row pitch can be a
+// pixel or two off the client's band — and over a few hundred rows that is a
+// whole row, which is enough to make the list name the wrong page.
+function feedCloneGeometry(feed) {
+    const first = feedCardAt(feed, feed.windowStart);
+    if (!first) {
+        return null;
+    }
+    const top = first.getBoundingClientRect().top + window.scrollY;
+    let pitch = feed.rowHeight;
+    const nextRow = feed.columns > 0 ? feedCardAt(feed, feed.windowStart + feed.columns) : null;
+    if (nextRow) {
+        const measured = Math.round(nextRow.getBoundingClientRect().top - first.getBoundingClientRect().top);
+        if (measured > 1) {
+            pitch = measured;
+        }
+    }
+    return { top, pitch };
+}
+
 function feedSetSpacers(feed) {
     feed.topSpacerRows = feedSpacerRows(feed, feed.anchorEnd, feed.windowStart);
     const rowsBelow = feedSpacerRows(feed, feed.windowEnd, feed.total);
@@ -2198,8 +2255,10 @@ async function feedJumpTo(index) {
     if (!feed || !feed.grid.isConnected) {
         return false;
     }
-    if (feedScrollToIndex(feed, index) && (feedCardAt(feed, index) || index < feed.anchorEnd)) {
-        return true;
+    // Only a position that is really on the grid can be scrolled to. Anything
+    // else is fetched first, so a jump never lands on empty space.
+    if (feedCardAt(feed, index) || index < feed.anchorEnd) {
+        return feedScrollToIndex(feed, index);
     }
     if (!(await feedShowBand(feed, index))) {
         return false;
@@ -2247,8 +2306,8 @@ function feedUpdate() {
     feedTrim(feed);
 }
 
-// Which item the reader is looking at, from the geometry alone: the client's
-// band plus the spacers and the measured row pitch say where every item is.
+// Which item the reader is looking at: the card under the header when there is
+// one, and otherwise the row the spacers put the viewport in.
 function getVisibleLibraryIndex() {
     const page = getActiveLibraryPage();
     if (!page) {
@@ -2260,6 +2319,12 @@ function getVisibleLibraryIndex() {
         if (feed.rowHeight <= 1) {
             return null;
         }
+        // The card under the header is exact; the arithmetic below is only for
+        // the spacers, where there is no card to read and a row is a guess.
+        const probed = feedProbeCardIndex();
+        if (probed !== null) {
+            return Math.min(feed.total - 1, Math.max(0, probed));
+        }
         const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
         const y = window.scrollY + Math.max(0, headerBottom) + 40;
         const clientTop = feedContentTop(feed);
@@ -2268,13 +2333,15 @@ function getVisibleLibraryIndex() {
             const row = Math.floor((y - clientTop) / feed.rowHeight);
             return Math.min(feed.anchorEnd - 1, Math.max(0, row * feed.columns));
         }
-        const clonesTop = clientBottom + (feed.topSpacerRows || 0) * feed.rowHeight;
+        const clones = feedCloneGeometry(feed);
+        const clonesTop = clones ? clones.top : clientBottom + (feed.topSpacerRows || 0) * feed.rowHeight;
+        const clonePitch = clones ? clones.pitch : feed.rowHeight;
         if (y < clonesTop) {
             // Inside the spacer: the reader is between the client's band and the
             // first copy, so the first copy is the nearest item.
             return Math.min(feed.total - 1, feed.windowStart);
         }
-        const row = Math.floor((y - clonesTop) / feed.rowHeight);
+        const row = Math.floor((y - clonesTop) / clonePitch);
         const index = feed.windowStart + row * feed.columns;
         return Math.min(feed.total - 1, Math.max(feed.windowStart, index));
     }
