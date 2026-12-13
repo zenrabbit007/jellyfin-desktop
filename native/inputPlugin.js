@@ -81,48 +81,10 @@ const PAGE_NAV_CLASS = 'jmp-page-nav';
 const PAGE_NAV_HOST_CLASS = 'jmp-page-nav-host';
 const PAGE_NAV_BODY_CLASS = 'jmp-has-page-nav';
 const PAGINATION_HIDDEN_ATTR = 'data-jmp-pagination-hidden';
-const FEED_RESTORING_BODY_CLASS = 'jmp-feed-restoring';
 const DEFAULT_LIBRARY_PAGE_SIZE = 100;
 // The navigator moves in 100-item steps whatever the grid holds, so a library
 // that is loaded whole is still walkable page by page.
 const LIBRARY_NAV_STEP = 100;
-
-// How many cards the grid lays out side by side, or 0 when it cannot be told.
-function getLibraryColumnCount() {
-    const page = getActiveLibraryPage();
-    if (!page) {
-        return 0;
-    }
-    if (libraryFeed?.page === page && libraryFeed.columns > 1) {
-        return libraryFeed.columns;
-    }
-    const cards = getContainerCards(findCardsContainer(page))
-        .filter(card => card.dataset.jmpFeed !== 'true');
-    if (cards.length < 2) {
-        return 0;
-    }
-    const top = cards[0].getBoundingClientRect().top;
-    let columns = 0;
-    for (const card of cards) {
-        if (Math.abs(card.getBoundingClientRect().top - top) >= 2) {
-            break;
-        }
-        columns++;
-    }
-    return columns;
-}
-
-// A page has to start on a row: the list scrolls to the row holding the page's
-// first item, and the row is named after its first item, so a step that lands
-// mid-row makes a jump come back one page short and the arrows stop moving.
-// Whole rows keep the step and the label saying the same thing.
-function getLibraryNavStep() {
-    const columns = getLibraryColumnCount();
-    if (columns < 2) {
-        return LIBRARY_NAV_STEP;
-    }
-    return Math.max(1, Math.round(LIBRARY_NAV_STEP / columns)) * columns;
-}
 
 let pagePickerOverlay = null;
 let pagePickerState = null;
@@ -171,15 +133,16 @@ function getPagePickerState(trigger) {
         return null;
     }
 
-    const pageSize = getLibraryNavStep();
+    const pageSize = LIBRARY_NAV_STEP;
     const totalPages = Math.ceil(visibleRange.total / pageSize);
     if (totalPages < 2) {
         return null;
     }
 
-    // Where the reader is, not which page the client last asked for. The step is
-    // whole rows, so the page under the reader and the page a jump asked for are
-    // the same; the jump anchor only covers the moment before the scroll lands.
+    // Where the reader is, not which page the client last asked for. A page
+    // boundary rarely falls on a row boundary, so right after a jump the row
+    // under the middle of the window can belong to the page before the one that
+    // was asked for; the jump itself is what the label has to name.
     const jumped = navAnchor && Date.now() < navAnchor.until ? navAnchor.index : null;
     const anchorIndex = jumped ?? getVisibleLibraryIndex() ?? visibleRange.startIndex;
     const currentPage = Math.min(totalPages, Math.floor(anchorIndex / pageSize) + 1);
@@ -454,18 +417,6 @@ function injectPagePickerStyle() {
         .jmp-page-picker-page:focus-visible {
             outline: 2px solid #00a4dc;
             outline-offset: 2px;
-        }
-
-        .libraryPage.jmp-feed-restoring .itemsContainer {
-            visibility: hidden;
-        }
-
-        /* Until the remembered band is on screen the navigator only knows the
-           first band, so it is hidden with the grid instead of naming page 1. */
-        body.${FEED_RESTORING_BODY_CLASS} .${PAGE_NAV_CLASS},
-        body.${FEED_RESTORING_BODY_CLASS} .MuiToolbar-root.padded-left .MuiChip-root,
-        body.${FEED_RESTORING_BODY_CLASS} .MuiToolbar-root.padded-left .MuiButtonGroup-root {
-            visibility: hidden;
         }
     `;
     const head = document.head || document.documentElement;
@@ -1017,10 +968,6 @@ function ensurePagePickerTrigger() {
         libraryPageObserver?.observe(page, { attributes: true, attributeFilter: ['class'] });
     }
 
-    // Runs in the mutation callback, before the new page is painted, so the grid
-    // of a library with a remembered position never flashes its first band.
-    syncFeedReveal();
-
     const chip = document.querySelector('.MuiToolbar-root.padded-left .MuiChip-root');
     const visibleRange = document.querySelector('.libraryPage') ? getVisiblePageRange() : null;
 
@@ -1091,17 +1038,12 @@ function initPagePicker() {
     document.addEventListener('viewshow', schedulePagePickerTriggerUpdate, true);
     window.addEventListener('scroll', handleWindowScroll, { passive: true });
     window.addEventListener('resize', scheduleViewportCheck);
-    // Scrolling, mutations and timers cover the interactive cases; this catches
-    // the rest (a page swapped while the window was idle, a missed event).
-    window.setInterval(scheduleViewportCheck, 1500);
 
     pagePickerTriggerObserver = new MutationObserver(schedulePagePickerTriggerUpdate);
     pagePickerTriggerObserver.observe(document.body, {
         childList: true,
         subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['data-id']
+        characterData: true
     });
     // The client renders a library page hidden and then shows it by changing the
     // class, which the observer above does not see; without this the feed would
@@ -1364,14 +1306,7 @@ function playVideosFromLibrary(event, playbackManager) {
         return;
     }
 
-    // The list on screen is a window on the library: the cards before it have
-    // been replaced by a spacer, so a position in the document says nothing
-    // about which item it is. The feed numbers its cards with the item index.
-    const feedIndex = Number(card.dataset.jmpIndex);
-    const knownIndex = Number.isInteger(feedIndex) ? feedIndex : null;
-    const nextVideoCard = knownIndex === null
-        ? siblingCards[cardIndex + 1]
-        : itemsContainer.querySelector(`[data-jmp-index="${knownIndex + 1}"]`);
+    const nextVideoCard = siblingCards[cardIndex + 1];
 
     let nextVideoId = nextVideoCard?.getAttribute('data-id');
     let nextVideoPromise;
@@ -1409,12 +1344,12 @@ function playVideosFromLibrary(event, playbackManager) {
         ? getVisiblePageRange()
         : null;
     const pageStartIndex = visiblePageRange?.startIndex ?? (Number(librarySettings.StartIndex) || 0);
-    const musicVideosPageSize = knownIndex === null ? siblingCards.length : 1;
+    const musicVideosPageSize = siblingCards.length;
     const musicVideoPageItemIds = Array.from(
         siblingCards,
         sibling => sibling.getAttribute('data-id')
     );
-    const musicVideoCurrentIndex = knownIndex ?? (pageStartIndex + cardIndex);
+    const musicVideoCurrentIndex = pageStartIndex + cardIndex;
     if (isMusicVideosPage && nextVideoId) {
         musicVideoNextIndex = musicVideoCurrentIndex + 1;
     }
@@ -1424,9 +1359,7 @@ function playVideosFromLibrary(event, playbackManager) {
         const pageRange = pagingText.match(/([\d,.\u00a0\u202f]+)\s*[-–]\s*([\d,.\u00a0\u202f]+)/);
         const legacyPageEnd = pageRange ? Number(pageRange[2].replace(/[^\d]/g, '')) : 0;
         const pageEnd = isMusicVideosPage
-            ? (knownIndex === null
-                ? visiblePageRange?.endIndex ?? pageStartIndex + siblingCards.length
-                : knownIndex + 1)
+            ? visiblePageRange?.endIndex ?? pageStartIndex + siblingCards.length
             : legacyPageEnd;
         const hasNextPage = isMusicVideosPage
             ? visiblePageRange?.total !== undefined
@@ -1440,8 +1373,8 @@ function playVideosFromLibrary(event, playbackManager) {
                 ? getMusicVideosPlaybackQuery(
                     libraryId,
                     librarySettings,
-                    knownIndex === null ? pageEnd - 1 : pageEnd,
-                    knownIndex === null ? musicVideosPageSize + 1 : 1
+                    pageEnd - 1,
+                    musicVideosPageSize + 1
                 )
                 : {
                     parentId: libraryId,
@@ -1459,18 +1392,6 @@ function playVideosFromLibrary(event, playbackManager) {
                     const resultItems = result?.Items || [];
                     if (!isMusicVideosPage) {
                         return resultItems[0]?.Id;
-                    }
-
-                    if (knownIndex !== null) {
-                        // The list knows which item this is, so its successor is
-                        // the next item of the library, mounted or not.
-                        const successor = resultItems[0];
-                        if (!successor?.Id) {
-                            return undefined;
-                        }
-                        musicVideoNextIndex = knownIndex + 1;
-                        musicVideoNextPageIds = [successor.Id];
-                        return successor.Id;
                     }
 
                     const anchorId = musicVideoPageItemIds[musicVideoPageItemIds.length - 1];
@@ -1554,27 +1475,25 @@ function playVideosFromLibrary(event, playbackManager) {
 
 // A library page shows one page of items and replaces the whole grid when the
 // reader moves to another page. That replacement is expensive — a full
-// re-render plus a scroll jump — and so is asking for a large library at once:
-// the first paint has to build a card for every item.
+// re-render plus a scroll jump — and so is asking for a whole large library at
+// once: the first paint has to build a card for every item.
 //
-// So the feed keeps the band the client rendered and appends the neighbouring
-// bands to it, a band at a time, as the reader approaches an edge of what is
-// mounted. Spacers stand in for everything that is not mounted, so the document
-// is as tall as the whole library while only a few hundred cards exist. The
-// client always stays pointed at its own first band — the top of the page is
-// React's, and nothing trims it — so a reader who returns to a library is
-// scrolled down to where they left it after that first band renders.
+// So a library is opened as a small first band, and the bands after it are
+// fetched and appended as copies of the client's own cards. Appending is cheap
+// and never touches React's tree, so scrolling does not re-render anything.
+// Whatever is far from the viewport is replaced by a spacer of the same height,
+// which keeps the document as tall as the whole library while only a few hundred
+// cards exist at a time.
 const INFINITE_SCROLL_LOG = true;
-// The band the client renders by itself, and the size of every band the feed
-// asks for.
+// The band the client renders by itself, and the step its own paging uses if it
+// ever has to page.
 const LIBRARY_PAGE_LIMIT = 120;
 const FEED_BAND_SIZE = 120;
-// Fetch the next band when the reader is this close to an edge of what is
+// Fetch the next band when the reader is this close to the edge of what is
 // mounted, so it is there before they reach it.
 const FEED_LOAD_AHEAD = 90;
 const FEED_MAX_CARDS = 600;
 const FEED_TRIM_TO = 420;
-const LIBRARY_POSITION_PREFIX = 'jmp-library-position:';
 
 function logInfiniteScroll(message, data) {
     if (!INFINITE_SCROLL_LOG) {
@@ -1587,19 +1506,10 @@ function logInfiniteScroll(message, data) {
     }
 }
 
-function readLibraryPosition(libraryId) {
-    if (!libraryId) {
-        return null;
-    }
-    const value = Number(window.localStorage.getItem(LIBRARY_POSITION_PREFIX + libraryId));
-    return Number.isFinite(value) && value > 0 ? value : null;
-}
-
 // The page size is a per-user value the client keeps in local storage, and each
-// library remembers the page it was left on. The client would open there on its
-// own, but the feed needs the band that holds the reader's remembered position,
-// so that its first render is where they left off. This runs before the client
-// boots.
+// library remembers the page it was left on — with the feed starting at the
+// first band, a remembered start index would open the list in the middle, so it
+// is put back to the first page. This runs before the client boots.
 function prepareLibraryView() {
     try {
         const credentials = JSON.parse(localStorage.getItem('jellyfin_credentials') || 'null');
@@ -1627,12 +1537,7 @@ function prepareLibraryView() {
             try {
                 const settings = JSON.parse(raw);
                 if (!settings || typeof settings !== 'object' || Array.isArray(settings) ||
-                    !('StartIndex' in settings)) {
-                    continue;
-                }
-                // The client's own remembered page is not used: the list is
-                // anchored on the band it renders, which is the first one.
-                if (Number(settings.StartIndex) === 0) {
+                    !('StartIndex' in settings) || Number(settings.StartIndex) === 0) {
                     continue;
                 }
                 settings.StartIndex = 0;
@@ -1646,12 +1551,11 @@ function prepareLibraryView() {
     }
 }
 
-// The request the client makes for a library describes its sort and filters, and
-// later bands have to match it or the appended items would be ordered
-// differently. The client's own request is the best source; when the client
-// answers from its persisted cache there is no request to read, so the stored
-// library settings — the same values it builds that request from — are used.
+// The Items request the client makes describes the library's sort and filters.
+// Later bands are asked for with those same parameters, so appended items stay
+// in the same order and under the same filters, whatever the library is.
 const libraryItemsParams = new Map();
+let lastLibraryItemsParams = null;
 
 function rememberLibraryItemsRequest(url) {
     const text = typeof url === 'string' ? url : url?.url;
@@ -1677,6 +1581,8 @@ function rememberLibraryItemsRequest(url) {
     if (!params.ParentId) {
         return;
     }
+
+    lastLibraryItemsParams = params;
     libraryItemsParams.set(params.ParentId, params);
     if (libraryItemsParams.size > 40) {
         libraryItemsParams.delete(libraryItemsParams.keys().next().value);
@@ -1756,96 +1662,73 @@ function parsePageRangeLabel(label) {
     return null;
 }
 
-// What the client's own grid holds. The chip is read last: the client keeps the
-// toolbar chip of the library that was open before, so the grid decides the
-// range and the chip only fills in the total.
-function getClientBand(page) {
-    const grid = findCardsContainer(page);
-    const cards = getContainerCards(grid).filter(card => card.dataset.jmpFeed !== 'true');
+// The range of items the active grid holds. What is on the grid decides it: the
+// client keeps the toolbar chip of the library that was open before, so reading
+// the chip first would describe the wrong library.
+function getActivePageRange(page) {
+    const feed = libraryFeed;
+    if (feed?.page === page && feed.topSpacer?.isConnected && feed.bottomSpacer?.isConnected) {
+        // The feed stands for the whole library, whatever the client's chip says.
+        return { startIndex: 0, endIndex: feed.total, total: feed.total, label: null };
+    }
+
+    const shown = getContainerCards(findCardsContainer(page)).length;
     const chipLabel = document.querySelector('.MuiToolbar-root.padded-left .MuiChip-label')
         ?.textContent?.trim();
     const parsed = parsePageRangeLabel(chipLabel || page.querySelector('.paging')?.textContent?.trim());
 
-    if (!cards.length) {
-        return null;
+    if (shown && (!parsed || parsed.total <= shown)) {
+        // Everything the library holds is on the grid.
+        return {
+            startIndex: parsed?.startIndex ?? 0,
+            endIndex: shown,
+            total: shown,
+            label: parsed?.label ?? chipLabel
+        };
     }
-    if (!parsed) {
-        return { grid, cards, startIndex: 0, total: cards.length };
-    }
-    if (parsed.total <= cards.length) {
-        return { grid, cards, startIndex: 0, total: cards.length };
-    }
-    return { grid, cards, startIndex: parsed.startIndex, total: parsed.total };
+    return parsed;
 }
 
-// The range of items the list holds: the feed keeps the whole library, whatever
-// the client's grid underneath it is showing.
-function getActivePageRange(page) {
-    if (libraryFeed?.page === page && libraryFeed.grid.isConnected) {
-        return { startIndex: 0, endIndex: libraryFeed.total, total: libraryFeed.total, label: null };
-    }
-    const band = getClientBand(page);
-    if (!band) {
-        return null;
-    }
-    return {
-        startIndex: band.startIndex,
-        endIndex: band.startIndex + band.cards.length,
-        total: band.total,
-        label: null
-    };
-}
-
-// ---------------------------------------------------------------------------
-// The list
-// ---------------------------------------------------------------------------
-
-const FEED_SPACER_CLASS = 'jmp-feed-spacer';
-const FEED_SPACER_STYLE = 'width:100%;flex:0 0 100%;height:0;pointer-events:none;';
-// The page a jump asked for, for as long as the label needs to catch up.
-let navAnchor = null;
+// The list the reader scrolls: the client's own first band, then bands appended
+// as the reader moves, with spacers standing in for what is not mounted. Null
+// while a library is small enough for the client to hold all of it.
 let libraryFeed = null;
 
-function feedSpacer() {
-    const spacer = document.createElement('div');
-    spacer.className = FEED_SPACER_CLASS;
-    spacer.setAttribute('aria-hidden', 'true');
-    spacer.style.cssText = FEED_SPACER_STYLE;
-    return spacer;
+const FEED_SPACER_CLASS = 'jmp-feed-spacer';
+// The page a jump asked for, for as long as the label needs to catch up.
+let navAnchor = null;
+const FEED_SPACER_STYLE = 'width:100%;flex:0 0 100%;pointer-events:none;';
+
+function feedRows(feed, count) {
+    return Math.ceil(count / Math.max(1, feed.columns));
 }
 
-// The spacer between two item counts, in rows. The client's band does not end on
-// a whole row (a band of 120 in nine columns leaves a row part filled), and the
-// spacer forces a line break, so the rows are counted from the band's own last
-// row rather than from its length.
-function feedSpacerRows(feed, fromIndex, toIndex) {
-    const columns = Math.max(1, feed.columns);
-    return Math.max(0, Math.ceil(toIndex / columns) - Math.ceil(fromIndex / columns));
+function feedHeight(feed, count) {
+    return feedRows(feed, Math.max(0, count)) * feed.rowHeight;
 }
 
-function feedCards(feed) {
-    return Array.from(feed.grid.children)
-        .filter(child => child.classList?.contains('card') && child.dataset.jmpFeed === 'true');
+function feedCloneCards(feed) {
+    return getContainerCards(feed.grid).filter(card => card.dataset.jmpFeed === 'true');
 }
 
 function feedCardAt(feed, index) {
-    return feed.grid.querySelector(`.card[data-jmp-feed="true"][data-jmp-index="${index}"]`);
+    return feed.grid.querySelector(`.card[data-jmp-index="${index}"]`);
 }
 
-// Columns and row pitch, measured from cards that are laid out. Cards are
-// uniform, so the first row and the start of the second are enough.
-function feedMeasure(feed, cards) {
-    const sample = cards || getContainerCards(feed.grid);
-    if (sample.length < 2) {
+// Row height and column count of the client's grid, measured from the cards it
+// rendered. Cards are uniform, so one row is enough.
+function feedMeasure(feed) {
+    const cards = getContainerCards(feed.grid);
+    if (!cards.length) {
         return;
     }
-    const first = sample[0].getBoundingClientRect();
+    const first = cards[0].getBoundingClientRect();
     if (!first.height) {
         return;
     }
 
     let columns = 0;
-    for (const card of sample) {
+    for (const card of cards) {
         if (Math.abs(card.getBoundingClientRect().top - first.top) < 2) {
             columns++;
         } else {
@@ -1854,7 +1737,7 @@ function feedMeasure(feed, cards) {
     }
 
     let pitch = Math.round(first.height);
-    for (const card of sample) {
+    for (const card of cards) {
         const top = card.getBoundingClientRect().top;
         if (top - first.top > first.height / 2) {
             pitch = Math.round(top - first.top);
@@ -1864,55 +1747,165 @@ function feedMeasure(feed, cards) {
 
     feed.columns = Math.max(1, columns);
     feed.rowHeight = Math.max(1, pitch);
-    feed.measuredWidth = feed.grid.clientWidth;
-}
-
-// The document position of the client's first card. Everything after it is
-// offset by whole rows, so this plus the row arithmetic is the whole geometry.
-function feedContentTop(feed) {
-    return feed.grid.getBoundingClientRect().top + window.scrollY;
-}
-
-function feedClientRows(feed) {
-    return Math.ceil(feed.anchorEnd / Math.max(1, feed.columns));
-}
-
-// Where the copies begin in the document: after the client's band and after the
-// spacer that stands in for the trimmed-away bands above them.
-function feedClonesTop(feed) {
-    return feedContentTop(feed) + feedClientRows(feed) * feed.rowHeight +
-        (feed.topSpacerRows || 0) * feed.rowHeight;
-}
-
-// Where the copies really begin and how tall their rows are. They are cloned
-// from the client's card but not laid out by it, so their row pitch can be a
-// pixel or two off the client's band — and over a few hundred rows that is a
-// whole row, which is enough to make the list name the wrong page.
-function feedCloneGeometry(feed) {
-    const first = feedCardAt(feed, feed.windowStart);
-    if (!first) {
-        return null;
-    }
-    const top = first.getBoundingClientRect().top + window.scrollY;
-    let pitch = feed.rowHeight;
-    const nextRow = feed.columns > 0 ? feedCardAt(feed, feed.windowStart + feed.columns) : null;
-    if (nextRow) {
-        const measured = Math.round(nextRow.getBoundingClientRect().top - first.getBoundingClientRect().top);
-        if (measured > 1) {
-            pitch = measured;
-        }
-    }
-    return { top, pitch };
 }
 
 function feedSetSpacers(feed) {
-    feed.topSpacerRows = feedSpacerRows(feed, feed.anchorEnd, feed.windowStart);
-    const rowsBelow = feedSpacerRows(feed, feed.windowEnd, feed.total);
-    feed.topSpacer.style.height = `${feed.topSpacerRows * feed.rowHeight}px`;
-    feed.bottomSpacer.style.height = `${rowsBelow * feed.rowHeight}px`;
+    // The row and column count follow the window width, and a wrong count would
+    // make the spacers drift away from the real list height, so measure again
+    // before every placement.
+    feedMeasure(feed);
+    feed.topSpacer.style.height =
+        `${Math.max(0, Math.round(feedHeight(feed, feed.windowStart - feed.anchorEnd)))}px`;
+    feed.bottomSpacer.style.height =
+        `${Math.max(0, Math.round(feedHeight(feed, feed.total - feed.windowEnd)))}px`;
 }
 
-function feedPrimeCard(card, feed, item, index) {
+function createFeedSpacer() {
+    const spacer = document.createElement('div');
+    spacer.className = FEED_SPACER_CLASS;
+    spacer.setAttribute('aria-hidden', 'true');
+    spacer.style.cssText = FEED_SPACER_STYLE;
+    spacer.style.height = '0px';
+    return spacer;
+}
+
+function createLibraryFeed(page, grid, cards, range) {
+    const base = Math.max(0, range.startIndex);
+    cards.forEach((card, index) => {
+        card.dataset.jmpIndex = String(base + index);
+    });
+
+    const feed = {
+        page,
+        grid,
+        base,
+        firstId: cards[0].dataset.id,
+        total: Math.max(range.total, base + cards.length),
+        anchorEnd: base + cards.length,
+        // The client's cards stay where they are — React owns them — so the
+        // spacers and the copies go after them.
+        windowStart: base + cards.length,
+        windowEnd: base + cards.length,
+        topSpacer: createFeedSpacer(),
+        bottomSpacer: createFeedSpacer(),
+        template: cards[0].cloneNode(true),
+        columns: 1,
+        rowHeight: 1,
+        measuredWidth: grid.clientWidth,
+        growing: false,
+        showing: null,
+        pendingLoad: null
+    };
+
+    grid.appendChild(feed.topSpacer);
+    grid.appendChild(feed.bottomSpacer);
+    feedMeasure(feed);
+    feedSetSpacers(feed);
+    logInfiniteScroll('feed', {
+        total: feed.total,
+        base,
+        anchorEnd: feed.anchorEnd,
+        columns: feed.columns,
+        rowHeight: feed.rowHeight
+    });
+    return feed;
+}
+
+function feedIsCurrent(feed, page) {
+    if (!feed || feed.page !== page || !feed.grid.isConnected ||
+        !feed.topSpacer.isConnected || !feed.bottomSpacer.isConnected) {
+        return false;
+    }
+    // The client re-renders the grid when the sort or a filter changes. It keeps
+    // the same page element, so the band the feed was built on has to be
+    // checked, not just the element.
+    const firstCard = feed.grid.querySelector('.card');
+    return firstCard?.dataset.jmpIndex === String(feed.base) &&
+        firstCard.dataset.id === feed.firstId;
+}
+
+function feedEnsure() {
+    const page = getActiveLibraryPage();
+    if (libraryFeed && feedIsCurrent(libraryFeed, page)) {
+        return libraryFeed;
+    }
+
+    const grid = page ? findCardsContainer(page) : null;
+    libraryFeed = null;
+    if (!grid) {
+        return null;
+    }
+    for (const stale of grid.querySelectorAll(`.${FEED_SPACER_CLASS}`)) {
+        stale.remove();
+    }
+
+    const range = getActivePageRange(page);
+    const cards = getContainerCards(grid);
+    if (!range?.total || !cards.length || range.total <= range.startIndex + cards.length) {
+        // Everything the library holds is on the grid already.
+        return null;
+    }
+
+    for (const card of cards) {
+        // A previous feed's copies, left behind by a grid the client rebuilt.
+        if (card.dataset.jmpFeed === 'true') {
+            card.remove();
+        }
+    }
+
+    libraryFeed = createLibraryFeed(page, grid, getContainerCards(grid), range);
+    return libraryFeed;
+}
+
+function feedRequestParams(feed, startIndex, limit) {
+    const stored = libraryItemsParams.get(getCurrentLibraryId()) || lastLibraryItemsParams;
+    const params = {};
+    for (const [key, value] of Object.entries(stored || {})) {
+        // The client's own request decides sort, filters and fields; only the
+        // window moves.
+        params[key] = Array.isArray(value) ? value.join(',') : value;
+    }
+    delete params.StartIndex;
+    delete params.Limit;
+    delete params.EnableTotalRecordCount;
+
+    if (!params.ParentId) {
+        params.ParentId = getCurrentLibraryId();
+    }
+    if (!params.SortBy) {
+        params.SortBy = 'SortName';
+    }
+    if (!params.SortOrder) {
+        params.SortOrder = 'Ascending';
+    }
+    if (!params.Fields) {
+        params.Fields = 'PrimaryImageAspectRatio,BasicSyncInfo,MediaSourceCount,Overview';
+    }
+    params.StartIndex = startIndex;
+    params.Limit = limit;
+    return params;
+}
+
+function feedFetchItems(feed, startIndex, limit) {
+    const userId = window.ApiClient?.getCurrentUserId?.();
+    if (!userId || limit <= 0) {
+        return Promise.resolve([]);
+    }
+
+    return window.ApiClient.getItems(userId, feedRequestParams(feed, startIndex, limit))
+        .then(result => Array.isArray(result?.Items) ? result.Items : [])
+        .catch(error => {
+            logInfiniteScroll('band-failed', { startIndex, limit, error: String(error) });
+            return [];
+        });
+}
+
+// A copy of one of the client's cards, pointed at another item. The client's own
+// cards stay untouched, so React never sees a tree it does not own.
+function feedMakeCard(feed, item, index) {
+    const card = feed.template.cloneNode(true);
+    const serverId = card.dataset.serverid || '';
+
     card.dataset.jmpIndex = String(index);
     card.dataset.jmpFeed = 'true';
     card.dataset.id = item.Id;
@@ -1925,53 +1918,94 @@ function feedPrimeCard(card, feed, item, index) {
     card.dataset.isfolder = item.IsFolder ? 'true' : 'false';
     card.dataset.prefix = item.Prefix || '';
 
+    const detailsUrl = `#/details?id=${item.Id}${serverId ? `&serverId=${serverId}` : ''}`;
     const link = card.querySelector('.cardOverlayContainer a') || card.querySelector('a');
     if (link) {
-        const serverId = card.dataset.serverid || feed.serverId || '';
-        link.setAttribute('href', `#/details?id=${item.Id}${serverId ? `&serverId=${serverId}` : ''}`);
+        link.setAttribute('href', detailsUrl);
         if (item.Name) {
             link.setAttribute('aria-label', item.Name);
         }
     }
 
-    const text = card.querySelector('.cardText');
-    if (text && item.Name) {
-        text.textContent = item.Name;
+    // The title and the year are separate rows in the client's card, and each
+    // one holds a link of its own.
+    const title = card.querySelector('.cardText-first');
+    const titleLink = title?.querySelector('a');
+    if (title && item.Name) {
+        if (titleLink) {
+            titleLink.textContent = item.Name;
+            titleLink.setAttribute('title', item.Name);
+            titleLink.setAttribute('href', detailsUrl);
+            titleLink.setAttribute('data-id', item.Id);
+            if (serverId) {
+                titleLink.setAttribute('data-serverid', serverId);
+            }
+        } else {
+            title.textContent = item.Name;
+        }
     }
+    const year = card.querySelector('.cardText-secondary');
+    if (year) {
+        year.textContent = item.ProductionYear ? String(item.ProductionYear) : '';
+        year.style.display = item.ProductionYear ? '' : 'none';
+    }
+
+    feedSetPoster(card, item, feed);
     return card;
 }
 
-function feedSetPoster(card, item, fillHeight) {
-    const tag = item.ImageTags?.Primary || item.PrimaryImageTag;
-    const image = card.querySelector('.cardImageContainer.coveredImage > div > span') ||
-        card.querySelector('.cardImageContainer.coveredImage');
-    if (!item.Id || !image) {
+// The poster is a layer inside the image container, painted over the placeholder
+// glyph the client draws for a card that has no image yet. Setting a background
+// on the container instead would put the poster behind that glyph.
+function feedSetPoster(card, item, feed) {
+    const container = card.querySelector('.cardImageContainer.coveredImage') ||
+        card.querySelector('.cardImageContainer');
+    if (!container) {
         return;
     }
+    container.querySelector('.jmp-feed-poster')?.remove();
+
+    const tag = item.ImageTags?.Primary || item.PrimaryImageTag;
+    if (!tag) {
+        // Nothing to show: leave the client's placeholder glyph in place.
+        return;
+    }
+
+    const height = Math.max(64, Math.round(feed.rowHeight));
+    const width = Math.max(64, Math.round(height * 0.66));
+    let url;
     try {
-        const params = { quality: 96, fillHeight: Math.max(64, Math.round(fillHeight)) };
-        if (tag) {
-            params.tag = tag;
-        }
-        const url = window.ApiClient.getUrl(`Items/${item.Id}/Images/Primary`, params);
-        image.style.backgroundImage = `url("${url}")`;
-        image.style.backgroundSize = 'cover';
-        image.style.backgroundPosition = 'center';
-        image.style.opacity = '1';
+        url = window.ApiClient.getUrl(`Items/${item.Id}/Images/Primary`, {
+            tag,
+            fillHeight: height,
+            fillWidth: width,
+            quality: 96
+        });
     } catch {
         // A missing poster is not worth failing the whole band for.
+        return;
     }
+
+    const holder = document.createElement('div');
+    holder.className = 'jmp-feed-poster';
+    holder.style.cssText = 'position:absolute;inset:0;z-index:0;';
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.style.cssText =
+        'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:1;transition:0.1s;';
+    holder.appendChild(img);
+    container.appendChild(holder);
 }
 
-// The copies always sit between the two spacers, after the client's band, which
-// is the part of the grid React owns and this list leaves alone.
-function feedInsert(feed, items, startIndex, where = 'end') {
+function feedInsertCards(feed, items, startIndex, where = 'end') {
     const fragment = document.createDocumentFragment();
     items.forEach((item, offset) => {
-        const card = feedPrimeCard(feed.template.cloneNode(true), feed, item, startIndex + offset);
-        feedSetPoster(card, item, feed.rowHeight);
-        fragment.appendChild(card);
+        fragment.appendChild(feedMakeCard(feed, item, startIndex + offset));
     });
+
     if (where === 'start') {
         feed.grid.insertBefore(fragment, feed.topSpacer.nextSibling);
     } else {
@@ -1979,120 +2013,39 @@ function feedInsert(feed, items, startIndex, where = 'end') {
     }
 }
 
-function feedClearCards(feed) {
-    for (const card of feedCards(feed)) {
-        card.remove();
-    }
-}
-
-function feedQueue(feed, work) {
+// Every band load goes through one queue, so a jump that arrives while a band
+// is still loading waits its turn instead of being dropped.
+function feedQueueLoad(feed, work) {
     const queued = (feed.pendingLoad || Promise.resolve()).catch(() => { }).then(work);
     feed.pendingLoad = queued.catch(() => { });
     return queued;
-}
-
-function feedRequestParams(feed, startIndex, limit) {
-    const captured = libraryItemsParams.get(feed.libraryId);
-    const params = {};
-
-    if (captured) {
-        for (const [key, value] of Object.entries(captured)) {
-            params[key] = Array.isArray(value) ? value.join(',') : value;
-        }
-    } else {
-        const settings = feed.settings || {};
-        params.ParentId = feed.libraryId;
-        params.Recursive = 'false';
-        params.Fields = 'PrimaryImageAspectRatio,BasicSyncInfo,MediaSourceCount,Overview';
-        params.ImageTypeLimit = 1;
-        params.EnableImageTypes = 'Primary,Backdrop,Thumb';
-        params.SortBy = Array.isArray(settings.SortBy) && settings.SortBy.length
-            ? settings.SortBy.join(',')
-            : 'SortName';
-        params.SortOrder = settings.SortOrder || 'Ascending';
-        for (const [key, value] of Object.entries(settings.Filters || {})) {
-            if (value === undefined || value === null) {
-                continue;
-            }
-            if (Array.isArray(value) && !value.length) {
-                continue;
-            }
-            params[key] = Array.isArray(value) ? value.join(',') : value;
-        }
-    }
-
-    delete params.StartIndex;
-    delete params.Limit;
-    delete params.EnableTotalRecordCount;
-    if (!params.ParentId) {
-        params.ParentId = feed.libraryId;
-    }
-    params.StartIndex = startIndex;
-    params.Limit = limit;
-    return params;
-}
-
-const FEED_REQUEST_TIMEOUT_MS = 8000;
-
-function feedFetch(feed, startIndex, limit) {
-    const userId = window.ApiClient?.getCurrentUserId?.();
-    if (!userId || limit <= 0) {
-        return Promise.resolve({ items: [], total: null });
-    }
-
-    const request = window.ApiClient.getItems(userId, feedRequestParams(feed, startIndex, limit))
-        .then(result => ({
-            items: Array.isArray(result?.Items) ? result.Items : [],
-            total: Number.isFinite(result?.TotalRecordCount) ? result.TotalRecordCount : null
-        }))
-        .catch(error => {
-            logInfiniteScroll('band-failed', { startIndex, limit, error: String(error) });
-            return { items: [], total: null };
-        });
-
-    // Bands are queued one behind the other, so a request that never settles
-    // would stop the list from ever loading again. Losing one band is the
-    // smaller loss.
-    const timeout = new Promise(resolve => {
-        window.setTimeout(() => resolve({ items: [], total: null }), FEED_REQUEST_TIMEOUT_MS);
-    });
-    return Promise.race([request, timeout]);
-}
-
-function feedApplyTotal(feed, total) {
-    if (total === null || total === feed.total) {
-        return;
-    }
-    feed.total = total;
-    feedSetSpacers(feed);
 }
 
 async function feedGrowForward(feed) {
     if (feed.growing || feed.windowEnd >= feed.total) {
         return false;
     }
-    const epoch = feed.epoch;
+
+    const start = feed.windowEnd;
+    const limit = Math.min(FEED_BAND_SIZE, feed.total - start);
     feed.growing = true;
     try {
-        return await feedQueue(feed, async () => {
-            if (libraryFeed !== feed || feed.epoch !== epoch) {
+        return await feedQueueLoad(feed, async () => {
+            const items = await feedFetchItems(feed, start, limit);
+            if (libraryFeed !== feed) {
                 return false;
             }
-            const start = feed.windowEnd;
-            const limit = Math.min(FEED_BAND_SIZE, feed.total - start);
-            const { items, total } = await feedFetch(feed, start, limit);
-            if (libraryFeed !== feed || feed.epoch !== epoch) {
-                return false;
+            if (items.length < limit) {
+                // The library holds less than the chip claimed; nothing may be
+                // promised below what actually exists.
+                feed.total = start + items.length;
             }
             if (!items.length) {
-                if (total !== null) {
-                    feedApplyTotal(feed, total);
-                }
+                feedSetSpacers(feed);
                 return false;
             }
-            feedInsert(feed, items, start);
+            feedInsertCards(feed, items, start);
             feed.windowEnd = start + items.length;
-            feedApplyTotal(feed, total);
             feedSetSpacers(feed);
             logInfiniteScroll('band', { start, count: items.length, windowEnd: feed.windowEnd });
             return true;
@@ -2102,36 +2055,22 @@ async function feedGrowForward(feed) {
     }
 }
 
-// Growing upwards prepends whole rows and takes their height out of the top
-// spacer in the same task, so what the reader is looking at does not move.
 async function feedGrowBackward(feed) {
     if (feed.growing || feed.windowStart <= feed.anchorEnd) {
         return false;
     }
-    const epoch = feed.epoch;
+
+    const start = Math.max(feed.anchorEnd, feed.windowStart - FEED_BAND_SIZE);
     feed.growing = true;
     try {
-        return await feedQueue(feed, async () => {
-            if (libraryFeed !== feed || feed.epoch !== epoch) {
+        return await feedQueueLoad(feed, async () => {
+            const items = await feedFetchItems(feed, start, feed.windowStart - start);
+            if (libraryFeed !== feed || !items.length) {
                 return false;
             }
-            const rows = Math.min(
-                Math.ceil(FEED_BAND_SIZE / feed.columns),
-                feedSpacerRows(feed, feed.anchorEnd, feed.windowStart)
-            );
-            if (rows < 1) {
-                return false;
-            }
-            const count = rows * feed.columns;
-            const start = feed.windowStart - count;
-            const { items } = await feedFetch(feed, start, count);
-            if (libraryFeed !== feed || feed.epoch !== epoch || !items.length) {
-                return false;
-            }
-            feedInsert(feed, items, start, 'start');
+            feedInsertCards(feed, items, start, 'start');
             feed.windowStart = start;
             feedSetSpacers(feed);
-            logInfiniteScroll('band-back', { start, count: items.length, windowStart: feed.windowStart });
             return true;
         });
     } finally {
@@ -2140,139 +2079,105 @@ async function feedGrowBackward(feed) {
 }
 
 // Puts the band holding the given index on the grid and drops the copies that
-// were there, which is how the navigator reaches a page that is not mounted.
+// were there, which is how the navigator reaches a page that is not loaded.
 function feedShowBand(feed, index) {
-    const row = Math.floor(Math.max(0, index) / Math.max(1, feed.columns));
-    const aligned = Math.max(0, Math.min(feed.total - 1, row * feed.columns));
-    const limit = Math.min(FEED_BAND_SIZE, feed.total - aligned);
-
-    // A position inside the band the client rendered needs no copies at all.
-    if (aligned < feed.anchorEnd) {
-        feedClearCards(feed);
-        feed.windowStart = feed.anchorEnd;
-        feed.windowEnd = feed.anchorEnd;
-        feed.epoch++;
-        feedSetSpacers(feed);
-        return Promise.resolve(true);
-    }
-
-    if (feed.showing === aligned) {
+    const aligned = feed.anchorEnd + Math.floor((index - feed.anchorEnd) / feed.columns) * feed.columns;
+    const start = Math.max(feed.anchorEnd, Math.min(feed.total - 1, aligned));
+    const limit = Math.min(FEED_BAND_SIZE, feed.total - start);
+    if (feed.showing === start) {
         return Promise.resolve(false);
     }
-    feed.showing = aligned;
-    feed.jumpingUntil = Date.now() + 400;
+    feed.showing = start;
 
-    return feedQueue(feed, async () => {
-        const { items, total } = await feedFetch(feed, aligned, limit);
+    return feedQueueLoad(feed, async () => {
+        const items = await feedFetchItems(feed, start, limit);
         if (libraryFeed !== feed || !items.length) {
             return false;
         }
-        feedClearCards(feed);
-        feed.windowStart = aligned;
-        feed.windowEnd = aligned;
-        feed.epoch++;
-        feedInsert(feed, items, aligned);
-        feed.windowEnd = aligned + items.length;
-        feedApplyTotal(feed, total);
+        for (const card of feedCloneCards(feed)) {
+            card.remove();
+        }
+        feed.windowStart = start;
+        feed.windowEnd = start;
+        feedInsertCards(feed, items, start);
+        feed.windowEnd = start + items.length;
         feedSetSpacers(feed);
-        logInfiniteScroll('band-show', { start: aligned, count: items.length });
+        logInfiniteScroll('jump', { start, count: items.length });
         return true;
     }).finally(() => {
-        if (feed.showing === aligned) {
+        if (feed.showing === start) {
             feed.showing = null;
         }
     });
 }
 
-// Drops rows the reader has passed, from whichever end has more of them, once
-// too much is mounted. Their height moves into the spacer, so nothing moves.
-// The client's band is never dropped: React owns those cards.
+// Drops copies that are well above the viewport and puts a spacer of the same
+// height in their place, so the document does not grow without bound.
 function feedTrim(feed) {
     const mounted = feed.windowEnd - feed.windowStart;
     if (mounted <= FEED_MAX_CARDS) {
         return;
     }
-    const excessRows = Math.floor((mounted - FEED_TRIM_TO) / Math.max(1, feed.columns));
-    if (excessRows <= 0) {
-        return;
-    }
 
-    const mountedRows = Math.ceil(mounted / Math.max(1, feed.columns));
-    const clonesTop = feedClonesTop(feed);
-    const rowsAbove = Math.max(0, Math.floor((window.scrollY - clonesTop) / feed.rowHeight));
-    const rowsVisible = Math.ceil(window.innerHeight / feed.rowHeight) + 1;
-    const rowsBelow = Math.max(0, mountedRows - rowsAbove - rowsVisible);
-
-    if (rowsAbove >= rowsBelow) {
-        const drop = Math.min(excessRows, rowsAbove) * feed.columns;
-        if (drop <= 0) {
-            return;
-        }
-        for (const card of feedCards(feed).slice(0, drop)) {
-            card.remove();
-        }
-        feed.windowStart += drop;
-        feedSetSpacers(feed);
-        logInfiniteScroll('trim', { side: 'top', drop, windowStart: feed.windowStart });
-        return;
-    }
-
-    const drop = Math.min(excessRows, rowsBelow) * feed.columns;
+    const drop = Math.floor((mounted - FEED_TRIM_TO) / feed.columns) * feed.columns;
     if (drop <= 0) {
         return;
     }
-    for (const card of feedCards(feed).slice(-drop)) {
+
+    const clones = feedCloneCards(feed).slice(0, drop);
+    if (clones.length < drop) {
+        return;
+    }
+    // Never pull out anything the reader can still see.
+    if (clones[clones.length - 1].getBoundingClientRect().bottom > 0) {
+        return;
+    }
+
+    for (const card of clones) {
         card.remove();
     }
-    feed.windowEnd -= drop;
+    feed.windowStart += drop;
     feedSetSpacers(feed);
-    logInfiniteScroll('trim', { side: 'bottom', drop, windowEnd: feed.windowEnd });
+    logInfiniteScroll('trim', { dropped: drop, windowStart: feed.windowStart });
 }
 
-function feedScrollToIndex(feed, index) {
-    const card = feedCardAt(feed, index) ||
-        getContainerCards(feed.grid)[index];
-    const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
-    let top;
-    if (card) {
-        top = card.getBoundingClientRect().top + window.scrollY;
-    } else if (index < feed.anchorEnd) {
-        top = feedContentTop(feed) + Math.floor(index / feed.columns) * feed.rowHeight;
-    } else {
-        top = feedClonesTop(feed) + Math.floor((index - feed.windowStart) / feed.columns) * feed.rowHeight;
+function feedScrollToCard(feed, index) {
+    const card = feedCardAt(feed, index);
+    if (!card) {
+        return false;
     }
-    window.scrollTo(0, Math.max(0, top - Math.max(0, headerBottom)));
-    // The list is about to be somewhere else; loading bands around where it
-    // used to be would be wasted, and would fight the scroll.
-    feed.jumpingUntil = Date.now() + 400;
+
+    const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
+    const top = card.getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom);
+    window.scrollTo(0, Math.max(0, top));
     navAnchor = { index, until: Date.now() + 800 };
     scheduleViewportCheck();
     return true;
 }
 
 async function feedJumpTo(index) {
-    const feed = libraryFeed;
-    if (!feed || !feed.grid.isConnected) {
+    const feed = feedEnsure();
+    if (!feed) {
         return false;
     }
-    // Only a position that is really on the grid can be scrolled to. Anything
-    // else is fetched first, so a jump never lands on empty space.
-    if (feedCardAt(feed, index) || index < feed.anchorEnd) {
-        return feedScrollToIndex(feed, index);
+    if (feedCardAt(feed, index)) {
+        return feedScrollToCard(feed, index);
     }
     if (!(await feedShowBand(feed, index))) {
         return false;
     }
-    return feedScrollToIndex(feed, index);
+    return feedScrollToCard(feed, index);
 }
 
 function feedUpdate() {
-    const feed = libraryFeed;
-    if (!feed || !feed.grid.isConnected) {
+    const feed = feedEnsure();
+    if (!feed) {
         return;
     }
+
     if (feed.grid.clientWidth !== feed.measuredWidth) {
-        feedMeasure(feed);
+        // The window changed width, so the rows and columns did too.
+        feed.measuredWidth = feed.grid.clientWidth;
         feedSetSpacers(feed);
     }
 
@@ -2281,23 +2186,15 @@ function feedUpdate() {
         return;
     }
 
-    if (Date.now() < feed.jumpingUntil) {
-        // A jump is in flight: the window it left is not where the reader is
-        // going, so nothing is grown from it.
-        feedTrim(feed);
+    if (index < feed.windowStart || index >= feed.windowEnd) {
+        // The reader is in a part of the list that is not mounted, which happens
+        // when they scroll faster than the bands load or into a trimmed region.
+        // Show the band that holds them rather than extending from the edge.
+        feedShowBand(feed, index).catch(() => { });
         return;
     }
 
-    if (index < feed.windowStart) {
-        feedGrowBackward(feed).catch(() => { });
-    } else if (index >= feed.windowEnd) {
-        // Just past the end: extend. Far past it: show the band that holds them.
-        if (index < feed.windowEnd + FEED_BAND_SIZE) {
-            feedGrowForward(feed).catch(() => { });
-        } else {
-            feedShowBand(feed, index).catch(() => { });
-        }
-    } else if (feed.total - feed.windowEnd > 0 && index >= feed.windowEnd - FEED_LOAD_AHEAD) {
+    if (feed.total - feed.windowEnd > 0 && index >= feed.windowEnd - FEED_LOAD_AHEAD) {
         feedGrowForward(feed).catch(() => { });
     } else if (feed.windowStart > feed.anchorEnd && index <= feed.windowStart + FEED_LOAD_AHEAD) {
         feedGrowBackward(feed).catch(() => { });
@@ -2306,53 +2203,27 @@ function feedUpdate() {
     feedTrim(feed);
 }
 
-// Which item the reader is looking at: the card under the header when there is
-// one, and otherwise the row the spacers put the viewport in.
+// Which item the reader is looking at. One hit test just under the header, with
+// the grid's geometry as a fallback, because this runs while they scroll.
 function getVisibleLibraryIndex() {
     const page = getActiveLibraryPage();
-    if (!page) {
-        return null;
-    }
-
-    const feed = libraryFeed?.page === page && libraryFeed.grid.isConnected ? libraryFeed : null;
-    if (feed) {
-        if (feed.rowHeight <= 1) {
-            return null;
-        }
-        // The card under the header is exact; the arithmetic below is only for
-        // the spacers, where there is no card to read and a row is a guess.
-        const probed = feedProbeCardIndex();
-        if (probed !== null) {
-            return Math.min(feed.total - 1, Math.max(0, probed));
-        }
-        const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
-        const y = window.scrollY + Math.max(0, headerBottom) + 40;
-        const clientTop = feedContentTop(feed);
-        const clientBottom = clientTop + feedClientRows(feed) * feed.rowHeight;
-        if (y < clientBottom) {
-            const row = Math.floor((y - clientTop) / feed.rowHeight);
-            return Math.min(feed.anchorEnd - 1, Math.max(0, row * feed.columns));
-        }
-        const clones = feedCloneGeometry(feed);
-        const clonesTop = clones ? clones.top : clientBottom + (feed.topSpacerRows || 0) * feed.rowHeight;
-        const clonePitch = clones ? clones.pitch : feed.rowHeight;
-        if (y < clonesTop) {
-            // Inside the spacer: the reader is between the client's band and the
-            // first copy, so the first copy is the nearest item.
-            return Math.min(feed.total - 1, feed.windowStart);
-        }
-        const row = Math.floor((y - clonesTop) / clonePitch);
-        const index = feed.windowStart + row * feed.columns;
-        return Math.min(feed.total - 1, Math.max(feed.windowStart, index));
-    }
-
-    // A library the client holds whole: its grid is the list.
-    const container = findCardsContainer(page);
+    const container = page ? findCardsContainer(page) : null;
     const cards = getContainerCards(container);
     const first = cards[0];
     if (!container || !first) {
         return null;
     }
+
+    const asIndex = value => {
+        const parsed = Number(value);
+        return Number.isInteger(parsed) ? parsed : null;
+    };
+    const feed = libraryFeed?.grid === container && libraryFeed.topSpacer?.isConnected
+        ? libraryFeed
+        : null;
+    const baseIndex = asIndex(first.dataset.jmpIndex) ??
+        asIndex(getActivePageRange(page)?.startIndex) ?? 0;
+
     try {
         const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
         const stack = document.elementsFromPoint(
@@ -2361,211 +2232,62 @@ function getVisibleLibraryIndex() {
         ) || [];
         for (const element of stack) {
             const card = element.closest?.('.card');
-            const hit = card ? cards.indexOf(card) : -1;
+            if (!card) {
+                continue;
+            }
+            const index = asIndex(card.dataset.jmpIndex);
+            if (index !== null) {
+                return index;
+            }
+            const hit = cards.indexOf(card);
             if (hit >= 0) {
-                return hit;
+                return baseIndex + hit;
             }
         }
+
         const rect = first.getBoundingClientRect();
         if (!rect.height) {
             return null;
         }
-        const columns = Math.max(1, Math.round(container.clientWidth / rect.width));
-        const row = Math.floor(Math.max(0, headerBottom - rect.top) / rect.height);
-        return Math.min(cards.length - 1, row * columns);
+        const columns = feed?.columns || Math.max(1, Math.round(container.clientWidth / rect.width));
+        const pitch = feed?.rowHeight || rect.height;
+        const row = Math.floor(Math.max(0, headerBottom - rect.top) / pitch);
+        const index = baseIndex + row * columns;
+        const last = feed ? feed.total - 1 : baseIndex + cards.length - 1;
+        return Math.min(last, index);
     } catch {
         return null;
     }
 }
 
-// The card under the header, if the reader is looking at one. Unlike the
-// geometric index this is only true for cards that are really on screen, which
-// is what restoring a position has to be checked against.
-function feedProbeCardIndex() {
-    const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
-    const x = Math.round(window.innerWidth / 2);
-    for (const offset of [40, 120, 200, 300]) {
-        const stack = document.elementsFromPoint(x, Math.round(headerBottom + offset)) || [];
-        for (const element of stack) {
-            const card = element.closest?.('.card');
-            const index = Number(card?.dataset.jmpIndex);
-            if (Number.isInteger(index)) {
-                return index;
-            }
-        }
-    }
-    return null;
-}
-
-// Moves to a position the list already holds: a plain scroll, so it costs
+// Moves to a position the grid already holds: a plain scroll, so it costs
 // nothing and leaves the list alone.
 function scrollToLibraryIndex(index) {
     const page = getActiveLibraryPage();
-    if (!page) {
-        return false;
-    }
-    if (libraryFeed?.page === page && libraryFeed.grid.isConnected) {
-        if (libraryFeed && (feedCardAt(libraryFeed, index) || index < libraryFeed.anchorEnd)) {
-            return feedScrollToIndex(libraryFeed, index);
-        }
+    const container = page ? findCardsContainer(page) : null;
+    const cards = getContainerCards(container);
+    if (!page || !cards.length) {
         return false;
     }
 
-    const container = findCardsContainer(page);
-    const cards = getContainerCards(container);
+    if (libraryFeed?.grid === container && libraryFeed.topSpacer?.isConnected) {
+        return feedScrollToCard(libraryFeed, index);
+    }
+
     const range = getActivePageRange(page);
-    if (!range || !cards.length) {
+    if (!range) {
         return false;
     }
     const offset = index - range.startIndex;
     if (offset < 0 || offset >= cards.length) {
         return false;
     }
+
     const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
     const top = cards[offset].getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom);
     window.scrollTo(0, Math.max(0, top));
     scheduleViewportCheck();
     return true;
-}
-
-function readLibrarySettings(libraryId) {
-    for (const prefix of ['musicvideos', 'folders']) {
-        const raw = window.localStorage.getItem(`${prefix} - ${libraryId}`);
-        if (!raw) {
-            continue;
-        }
-        try {
-            const parsed = JSON.parse(raw);
-            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-        } catch {
-            return null;
-        }
-    }
-    return null;
-}
-
-// Starts a list on a library the client cannot hold whole: its own band becomes
-// the fixed top of the list, and the bands after it are copies.
-function createLibraryFeed(page) {
-    const band = getClientBand(page);
-    if (!band || !band.cards.length || band.total <= band.cards.length) {
-        return null;
-    }
-
-    const libraryId = getCurrentLibraryId();
-    const settings = readLibrarySettings(libraryId) || {};
-    if (settings.ViewMode && settings.ViewMode !== 'grid') {
-        // The list layout is the client's own business.
-        return null;
-    }
-    if (getComputedStyle(band.grid).flexWrap !== 'wrap') {
-        // The client applies the grid's layout classes after the container
-        // exists; a container that is not a wrapping grid yet is not ready.
-        return null;
-    }
-
-    band.cards.forEach((card, offset) => {
-        card.dataset.jmpIndex = String(offset);
-    });
-
-    const feed = {
-        page,
-        libraryId,
-        settings,
-        grid: band.grid,
-        clientGrid: band.grid,
-        template: band.cards[0].cloneNode(true),
-        templateId: band.cards[0].dataset.id,
-        serverId: band.cards[0].dataset.serverid || '',
-        total: band.total,
-        anchorEnd: band.cards.length,
-        windowStart: band.cards.length,
-        windowEnd: band.cards.length,
-        topSpacer: feedSpacer(),
-        bottomSpacer: feedSpacer(),
-        columns: 1,
-        rowHeight: 1,
-        measuredWidth: 0,
-        topSpacerRows: 0,
-        epoch: 0,
-        jumpingUntil: 0,
-        growing: false,
-        showing: null,
-        pendingLoad: null
-    };
-    feedMeasure(feed, band.cards);
-
-    band.grid.append(feed.topSpacer, feed.bottomSpacer);
-    feedSetSpacers(feed);
-
-    logInfiniteScroll('feed', {
-        total: feed.total,
-        anchor: feed.anchorEnd,
-        columns: feed.columns,
-        rowHeight: feed.rowHeight
-    });
-    return feed;
-}
-
-function feedIsCurrent(feed, page) {
-    if (!feed || feed.page !== page || !feed.grid.isConnected ||
-        !feed.topSpacer.isConnected || !feed.bottomSpacer.isConnected) {
-        return false;
-    }
-    // The client re-renders its grid when the sort or a filter changes; when the
-    // band underneath no longer matches, the list is rebuilt from the new one.
-    return getContainerCards(feed.grid)[0]?.dataset.id === feed.templateId;
-}
-
-function feedTeardown() {
-    if (!libraryFeed) {
-        return;
-    }
-    const feed = libraryFeed;
-    libraryFeed = null;
-    for (const card of feedCards(feed)) {
-        card.remove();
-    }
-    feed.topSpacer.remove();
-    feed.bottomSpacer.remove();
-}
-
-// A previous list may have left spacers or copies behind in a grid the client
-// rebuilt; those would sit in the document as stray items.
-function feedSweep() {
-    const keep = libraryFeed?.grid;
-    for (const page of document.querySelectorAll('.libraryPage')) {
-        for (const grid of page.querySelectorAll('.itemsContainer')) {
-            if (grid === keep) {
-                continue;
-            }
-            for (const stale of grid.querySelectorAll(`.${FEED_SPACER_CLASS}, .card[data-jmp-feed="true"]`)) {
-                stale.remove();
-            }
-        }
-    }
-}
-
-function feedEnsure() {
-    const page = getActiveLibraryPage();
-    if (!page) {
-        feedTeardown();
-        feedSweep();
-        return null;
-    }
-    if (libraryFeed && feedIsCurrent(libraryFeed, page)) {
-        return libraryFeed;
-    }
-    if (libraryFeed) {
-        logInfiniteScroll('rebuild', {
-            firstId: getContainerCards(libraryFeed.grid)[0]?.dataset.id || null
-        });
-        feedTeardown();
-    }
-
-    libraryFeed = createLibraryFeed(page);
-    feedSweep();
-    return libraryFeed;
 }
 
 // The label names the page the reader is looking at, so it has to follow the
@@ -2605,11 +2327,9 @@ function scheduleViewportCheck() {
 
 function handleViewportCheck() {
     viewportCheckFrame = 0;
-    feedEnsure();
     feedUpdate();
     followLibraryPosition();
-    const restoring = syncFeedReveal();
-    if (!restoring && Date.now() - lastLabelUpdateAt >= 150) {
+    if (Date.now() - lastLabelUpdateAt >= 150) {
         lastLabelUpdateAt = Date.now();
         updatePageNavLabel();
     }
@@ -2617,22 +2337,18 @@ function handleViewportCheck() {
 
 // Where the reader was in each library, so coming back to one puts them back
 // where they left it.
-// `attempts` and `deadline` bound the restore: the client resets the scroll when
-// it finishes mounting a page, so the scroll has to be re-asserted until the
-// card under the header really is the remembered one. `settleUntil` then keeps
-// that late reset from being written back over the remembered position.
-let libraryPosition = {
-    id: null,
-    restored: true,
-    target: null,
-    jumping: false,
-    attempts: 0,
-    deadline: 0,
-    settleUntil: 0,
-    savingDisabled: false
-};
+const LIBRARY_POSITION_PREFIX = 'jmp-library-position:';
+let libraryPosition = { id: null, restored: true, target: null, jumping: false };
 let lastSavedPositionAt = 0;
 let lastSavedPositionIndex = -1;
+
+function readLibraryPosition(libraryId) {
+    if (!libraryId) {
+        return null;
+    }
+    const value = Number(window.localStorage.getItem(LIBRARY_POSITION_PREFIX + libraryId));
+    return Number.isFinite(value) && value > 0 ? value : null;
+}
 
 function followLibraryPosition() {
     const libraryId = getCurrentLibraryId();
@@ -2642,21 +2358,42 @@ function followLibraryPosition() {
             id: libraryId,
             restored: false,
             target: readLibraryPosition(libraryId),
-            jumping: false,
-            attempts: 0,
-            deadline: Date.now() + 2500,
-            settleUntil: 0,
-            savingDisabled: false
+            jumping: false
         };
         lastSavedPositionIndex = -1;
     }
 
     if (!libraryPosition.restored) {
-        restoreLibraryPosition();
+        if (libraryPosition.target === null) {
+            libraryPosition.restored = true;
+        } else {
+            const page = getActiveLibraryPage();
+            const range = page ? getActivePageRange(page) : null;
+            const shown = getContainerCards(page ? findCardsContainer(page) : null).length;
+            if (!range || !shown) {
+                return;
+            }
+            const target = Math.min(libraryPosition.target, Math.max(0, range.total - 1));
+            if (scrollToLibraryIndex(target)) {
+                libraryPosition.restored = true;
+            } else if (!libraryPosition.jumping) {
+                // The position is in a band that is not on the grid.
+                libraryPosition.jumping = true;
+                feedJumpTo(target)
+                    .catch(() => false)
+                    .then(reached => {
+                        if (reached) {
+                            libraryPosition.restored = true;
+                        }
+                    })
+                    .finally(() => {
+                        libraryPosition.jumping = false;
+                    });
+            }
+        }
     }
 
-    if (!libraryPosition.restored || libraryPosition.savingDisabled ||
-        Date.now() < libraryPosition.settleUntil || Date.now() - lastSavedPositionAt < 500) {
+    if (!libraryPosition.restored || Date.now() - lastSavedPositionAt < 500) {
         return;
     }
     const index = getVisibleLibraryIndex();
@@ -2669,53 +2406,6 @@ function followLibraryPosition() {
         window.localStorage.setItem(LIBRARY_POSITION_PREFIX + libraryPosition.id, String(index));
     } catch {
         // Remembering the position is a convenience; never let it matter.
-    }
-}
-
-function restoreLibraryPosition() {
-    const { target } = libraryPosition;
-    if (target === null) {
-        libraryPosition.restored = true;
-        libraryPosition.settleUntil = Date.now() + 400;
-        return;
-    }
-
-    const page = getActiveLibraryPage();
-    const range = page ? getActivePageRange(page) : null;
-    if (!range) {
-        return;
-    }
-    const wanted = Math.min(target, Math.max(0, range.total - 1));
-
-    // The remembered item counts as reached once it is the row the header sits
-    // on, which is the same position the navigator would call current.
-    const here = feedProbeCardIndex();
-    const tolerance = Math.max(1, libraryFeed?.columns || 8);
-    if (here !== null && Math.abs(here - wanted) <= tolerance) {
-        libraryPosition.restored = true;
-        libraryPosition.settleUntil = Date.now() + 800;
-        return;
-    }
-
-    if (libraryPosition.attempts++ >= 10 || Date.now() > libraryPosition.deadline) {
-        // Give up after a couple of seconds and keep whatever is on screen,
-        // but do not write it back: the remembered position is still the better
-        // one, and the next visit can try again.
-        libraryPosition.restored = true;
-        libraryPosition.savingDisabled = true;
-        return;
-    }
-
-    if (scrollToLibraryIndex(wanted)) {
-        return;
-    }
-    if (!libraryPosition.jumping && libraryFeed) {
-        libraryPosition.jumping = true;
-        feedJumpTo(wanted)
-            .catch(() => false)
-            .finally(() => {
-                libraryPosition.jumping = false;
-            });
     }
 }
 
@@ -3121,49 +2811,4 @@ class inputPlugin {
 }
 
 window._inputPlugin = inputPlugin;
-// The client always renders the first band, so a remembered position can only be
-// restored after that band exists. Hiding the grid until then keeps the reader
-// from seeing the top of the library first and then being moved away from it.
-const FEED_REVEAL_TIMEOUT_MS = 4000;
-let feedReveal = { page: null, libraryId: null, hideUntil: 0 };
-
-function syncFeedReveal() {
-    const page = getActiveLibraryPage();
-    if (!page) {
-        for (const other of document.querySelectorAll('.libraryPage')) {
-            other.classList.remove('jmp-feed-restoring');
-        }
-        document.body.classList.remove(FEED_RESTORING_BODY_CLASS);
-        feedReveal = { page: null, libraryId: null, hideUntil: 0 };
-        return false;
-    }
-
-    // The client reuses a library's page element when the reader comes back to
-    // it, so entering the library is what restarts the grace period.
-    const libraryId = getCurrentLibraryId();
-    if (feedReveal.page !== page || feedReveal.libraryId !== libraryId) {
-        feedReveal = { page, libraryId, hideUntil: Date.now() + FEED_REVEAL_TIMEOUT_MS };
-    }
-    for (const other of document.querySelectorAll('.libraryPage')) {
-        if (other !== page) {
-            other.classList.remove('jmp-feed-restoring');
-        }
-    }
-
-    // Read straight from storage rather than from the restore state, so the grid
-    // can be hidden in the same task that first shows it.
-    const saved = readLibraryPosition(libraryId);
-    const restored = libraryPosition.id === libraryId && libraryPosition.restored;
-    const waiting = saved !== null && !restored && Date.now() < feedReveal.hideUntil;
-    page.classList.toggle('jmp-feed-restoring', waiting);
-    if (waiting) {
-        document.body.classList.add(FEED_RESTORING_BODY_CLASS);
-    } else if (document.body.classList.contains(FEED_RESTORING_BODY_CLASS)) {
-        // Name the page from the band that is now on screen before the
-        // navigator appears, or it would come back with the first band's label.
-        updatePageNavLabel();
-        document.body.classList.remove(FEED_RESTORING_BODY_CLASS);
-    }
-    return waiting;
-}
 })();
