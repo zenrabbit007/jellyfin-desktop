@@ -2437,20 +2437,28 @@ function feedUpdate(index = null) {
         return;
     }
 
-    // The client's own band is mounted from `base`, while `windowStart` is the
-    // end of it, so the reader can be inside a band the feed did not append.
-    const mountedStart = Math.min(feed.base, feed.windowStart);
-    if (index < mountedStart || index >= feed.windowEnd) {
+    // Two bands are mounted: the client's own, from `base` to `anchorEnd`, and
+    // the copies, from `windowStart` to `windowEnd`. Everything between them is
+    // a spacer, so a position in there is not "near the window", it is unmounted.
+    const inClientBand = index >= feed.base && index < feed.anchorEnd;
+    const inCopies = index >= feed.windowStart && index < feed.windowEnd;
+    if (!inClientBand && !inCopies) {
         // The reader is in a part of the list that is not mounted, which happens
-        // when they scroll faster than the bands load or into a trimmed region.
-        // Show the band that holds them rather than extending from the edge.
+        // when they scroll faster than the bands load, into a trimmed region, or
+        // after a jump. Show the band that holds them: growing toward it would
+        // pull in every band in between, one per tick.
         if (feedCanLoad(feed)) {
             feedShowBand(feed, index).catch(() => { });
         }
         return;
     }
 
-    if (feed.total - feed.windowEnd > 0 && index >= feed.windowEnd - FEED_LOAD_AHEAD) {
+    if (inClientBand) {
+        if (feed.windowStart <= feed.anchorEnd &&
+            feed.total - feed.windowEnd > 0 && index >= feed.windowEnd - FEED_LOAD_AHEAD) {
+            feedGrow(feed, true).catch(() => { });
+        }
+    } else if (feed.total - feed.windowEnd > 0 && index >= feed.windowEnd - FEED_LOAD_AHEAD) {
         feedGrow(feed, true).catch(() => { });
     } else if (feed.windowStart > feed.anchorEnd && index <= feed.windowStart + FEED_LOAD_AHEAD) {
         feedGrow(feed, false).catch(() => { });
