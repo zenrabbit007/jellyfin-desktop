@@ -1660,6 +1660,13 @@ const FEED_PREFETCH_AHEAD = FEED_BAND_SIZE;
 const FEED_RETRY_MS = 1500;
 const FEED_MAX_CARDS = 600;
 const FEED_TRIM_TO = 420;
+// Posters are loaded by the feed, not by the browser's lazy loader: hundreds of
+// image requests at once bury the few the reader can see, because the server
+// encodes each image and plain HTTP allows six connections per host.
+const FEED_IMAGE_CONCURRENCY = 6;
+const FEED_IMAGE_MARGIN = 800;
+// The band after the mounted one starts loading images this many items early.
+const FEED_IMAGE_PREFETCH = 24;
 
 function logInfiniteScroll(message, data) {
     if (!INFINITE_SCROLL_LOG) {
@@ -1913,6 +1920,11 @@ function feedMeasure(feed) {
 
     feed.columns = Math.max(1, columns);
     feed.rowHeight = Math.max(1, pitch);
+
+    // The poster box is smaller than the card: the title rows sit under it.
+    const poster = cards[0].querySelector('.cardImageContainer')?.getBoundingClientRect();
+    feed.posterWidth = Math.max(32, Math.round(poster?.width || first.width));
+    feed.posterHeight = Math.max(32, Math.round(poster?.height || first.height));
 }
 
 function feedSetSpacers(feed) {
@@ -1958,13 +1970,19 @@ function createLibraryFeed(page, grid, cards, range) {
         template: cards[0].cloneNode(true),
         columns: 1,
         rowHeight: 1,
+        posterWidth: 0,
+        posterHeight: 0,
         measuredWidth: grid.clientWidth,
         growing: false,
         showing: null,
         showPromise: null,
         pendingLoad: null,
         prefetchHandle: 0,
-        retryAt: 0
+        retryAt: 0,
+        imageObserver: null,
+        imageQueue: [],
+        imageQueued: new Set(),
+        imageActive: 0
     };
 
     grid.appendChild(feed.topSpacer);
@@ -2003,6 +2021,16 @@ function feedCancelPrefetch(feed) {
     feed.prefetchHandle = 0;
 }
 
+function feedReleaseImages(feed) {
+    if (!feed) {
+        return;
+    }
+    feed.imageObserver?.disconnect();
+    feed.imageObserver = null;
+    feed.imageQueue.length = 0;
+    feed.imageQueued.clear();
+}
+
 function feedEnsure(readerIndex = null) {
     const page = getActiveLibraryPage();
     if (libraryFeed && feedIsCurrent(libraryFeed, page)) {
@@ -2011,6 +2039,7 @@ function feedEnsure(readerIndex = null) {
 
     const grid = page ? findCardsContainer(page) : null;
     feedCancelPrefetch(libraryFeed);
+    feedReleaseImages(libraryFeed);
     libraryFeed = null;
     if (!grid) {
         return null;
@@ -2180,15 +2209,19 @@ function feedSetPoster(card, item, feed) {
         return;
     }
 
-    const height = Math.max(64, Math.round(feed.rowHeight));
-    const width = Math.max(64, Math.round(height * 0.66));
+    // Ask for the pixels the box actually shows, and let the server keep the
+    // image's own aspect: a card in a landscape library cropped to a portrait
+    // thumbnail is both wrong and soft on a retina display.
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.round(Math.max(48, (feed.posterWidth || feed.rowHeight * 0.66) * ratio));
+    const height = Math.round(Math.max(48, (feed.posterHeight || feed.rowHeight) * ratio));
     let url;
     try {
         url = window.ApiClient.getUrl(`Items/${item.Id}/Images/Primary`, {
             tag,
-            fillHeight: height,
-            fillWidth: width,
-            quality: 96
+            maxWidth: width,
+            maxHeight: height,
+            quality: 90
         });
     } catch {
         // A missing poster is not worth failing the whole band for.
@@ -2199,9 +2232,9 @@ function feedSetPoster(card, item, feed) {
     holder.className = 'jmp-feed-poster';
     holder.style.cssText = 'position:absolute;inset:0;z-index:0;';
     const img = document.createElement('img');
-    img.src = url;
+    // The source is set when the feed starts the load, not here: see feedPumpImages.
+    img.dataset.jmpSrc = url;
     img.alt = '';
-    img.loading = 'lazy';
     img.decoding = 'async';
     img.style.cssText =
         'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:1;transition:0.1s;';
@@ -2209,16 +2242,88 @@ function feedSetPoster(card, item, feed) {
     container.appendChild(holder);
 }
 
+// One gate for every poster of the feed. Requests go out nearest the viewport
+// first, at most FEED_IMAGE_CONCURRENCY at a time, and a card that never comes
+// near the viewport is never requested at all.
+function feedImageOf(card) {
+    return card?.querySelector('.jmp-feed-poster img') || null;
+}
+
+function feedQueueImage(feed, img, prefetch = false) {
+    if (!feed || !img?.dataset.jmpSrc || !img.isConnected || feed.imageQueued.has(img)) {
+        return;
+    }
+    feed.imageQueued.add(img);
+    const rect = img.getBoundingClientRect();
+    const distance = Math.abs(rect.top + rect.height / 2 - window.innerHeight / 2);
+    feed.imageQueue.push({
+        img,
+        url: img.dataset.jmpSrc,
+        priority: prefetch ? distance + 1e7 : distance
+    });
+    feedPumpImages(feed);
+}
+
+function feedPumpImages(feed) {
+    if (libraryFeed !== feed) {
+        return;
+    }
+    while (feed.imageActive < FEED_IMAGE_CONCURRENCY && feed.imageQueue.length) {
+        feed.imageQueue.sort((a, b) => a.priority - b.priority);
+        const { img, url } = feed.imageQueue.shift();
+        if (!img.isConnected || img.getAttribute('src')) {
+            continue;
+        }
+        feed.imageActive++;
+        const release = () => {
+            feed.imageActive--;
+            feedPumpImages(feed);
+        };
+        img.addEventListener('load', release, { once: true });
+        img.addEventListener('error', release, { once: true });
+        img.src = url;
+    }
+}
+
+function feedObserveCard(feed, card) {
+    if (!feed.imageObserver) {
+        feed.imageObserver = new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) {
+                    continue;
+                }
+                feed.imageObserver.unobserve(entry.target);
+                feedQueueImage(feed, feedImageOf(entry.target));
+            }
+        }, { rootMargin: `${FEED_IMAGE_MARGIN}px 0px` });
+    }
+    feed.imageObserver.observe(card);
+}
+
+function feedPrefetchImages(feed, startIndex, count) {
+    for (let offset = 0; offset < count; offset++) {
+        const card = feedCardAt(feed, startIndex + offset);
+        if (card) {
+            feedQueueImage(feed, feedImageOf(card), true);
+        }
+    }
+}
+
 function feedInsertCards(feed, items, startIndex, where = 'end') {
     const fragment = document.createDocumentFragment();
-    items.forEach((item, offset) => {
-        fragment.appendChild(feedMakeCard(feed, item, startIndex + offset));
+    const cards = items.map((item, offset) => {
+        const card = feedMakeCard(feed, item, startIndex + offset);
+        fragment.appendChild(card);
+        return card;
     });
 
     if (where === 'start') {
         feed.grid.insertBefore(fragment, feed.topSpacer.nextSibling);
     } else {
         feed.grid.insertBefore(fragment, feed.bottomSpacer);
+    }
+    for (const card of cards) {
+        feedObserveCard(feed, card);
     }
 }
 
@@ -2296,6 +2401,9 @@ function feedGrow(feed, forward) {
         feedInsertCards(feed, items, start, forward ? 'end' : 'start');
         if (forward) {
             feed.windowEnd = start + items.length;
+            // Start the nearest posters of the new band now, so they are warm
+            // by the time the reader scrolls to them.
+            feedPrefetchImages(feed, start, Math.min(items.length, FEED_IMAGE_PREFETCH));
         } else {
             feed.windowStart = start;
         }
@@ -2347,6 +2455,7 @@ function feedShowBand(feed, index) {
         feed.windowEnd = start + items.length;
         feed.retryAt = 0;
         feedSetSpacers(feed);
+        feedPrefetchImages(feed, start, Math.min(items.length, FEED_IMAGE_PREFETCH));
         logInfiniteScroll('jump', { start, count: items.length });
         return true;
     }).finally(() => {
