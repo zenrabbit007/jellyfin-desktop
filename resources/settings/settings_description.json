@@ -155,6 +155,12 @@
         "default": false
       },
       {
+        "value": "smoothScrolling",
+        "display_name": "Smooth Library Scrolling",
+        "help": "Loads large libraries as one continuous scrolling grid instead of a page at a time. Disable this to use the standard paged library view and the library page size from Jellyfin's display settings. Turning it off takes effect right away; turning it on takes effect the next time the app starts.",
+        "default": true
+      },
+      {
         "value": "ignoreSSLErrors",
         "default": false,
         "hidden": true

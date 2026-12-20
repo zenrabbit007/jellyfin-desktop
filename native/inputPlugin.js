@@ -100,20 +100,13 @@ function getCurrentLibraryId() {
 }
 
 function getLibraryPageSize(visibleRange) {
+    // The web client reads exactly this key, so the navigator has to read the
+    // same one or its pages stop lining up with the client's.
     const userId = window.ApiClient?.getCurrentUserId?.();
-    const keys = userId ? [`${userId}-libraryPageSize`] : [];
-    for (let i = 0; i < window.localStorage.length; i++) {
-        const key = window.localStorage.key(i);
-        if (key?.endsWith('-libraryPageSize')) {
-            keys.push(key);
-        }
-    }
-
-    for (const key of keys) {
-        const pageSize = parseInt(window.localStorage.getItem(key), 10);
-        if (Number.isInteger(pageSize) && pageSize > 0) {
-            return pageSize;
-        }
+    const key = userId ? `${userId}-libraryPageSize` : 'libraryPageSize';
+    const pageSize = parseInt(window.localStorage.getItem(key), 10);
+    if (Number.isInteger(pageSize) && pageSize > 0) {
+        return pageSize;
     }
 
     if (visibleRange.endIndex < visibleRange.total) {
@@ -133,10 +126,23 @@ function getPagePickerState(trigger, visibleIndex = null) {
         return null;
     }
 
-    const pageSize = LIBRARY_NAV_STEP;
+    const smoothScrolling = isSmoothScrollingEnabled();
+    const pageSize = smoothScrolling ? LIBRARY_NAV_STEP : getLibraryPageSize(visibleRange);
     const totalPages = Math.ceil(visibleRange.total / pageSize);
     if (totalPages < 2) {
         return null;
+    }
+
+    if (!smoothScrolling) {
+        return {
+            trigger,
+            libraryId: getCurrentLibraryId(),
+            pageSize,
+            total: visibleRange.total,
+            totalPages,
+            currentPage: Math.floor(visibleRange.startIndex / pageSize) + 1,
+            label: visibleRange.label
+        };
     }
 
     // Where the reader is, not which page the client last asked for. A page
@@ -804,6 +810,22 @@ async function goToLibraryPage(state, pageNumber) {
         Math.max(0, (pageNumber - 1) * state.pageSize),
         Math.max(0, state.total - 1)
     );
+
+    if (!isSmoothScrollingEnabled()) {
+        const currentStart = getVisiblePageRange()?.startIndex;
+        window.scrollTo(0, 0);
+        if (currentStart === targetStartIndex) {
+            return;
+        }
+        if (!(await setLibraryPage(state, targetStartIndex)) &&
+            !(await stepLibraryPage(state, targetStartIndex))) {
+            console.warn('Input Plugin: Could not change the library page.', {
+                targetStartIndex,
+                visibleRange: getVisiblePageRange()?.label || null
+            });
+        }
+        return;
+    }
 
     // A position the grid already holds is reached by scrolling, which is
     // instant and leaves the list alone. A position it does not hold is loaded
@@ -1660,6 +1682,16 @@ const FEED_PREFETCH_AHEAD = FEED_BAND_SIZE;
 const FEED_RETRY_MS = 1500;
 const FEED_MAX_CARDS = 600;
 const FEED_TRIM_TO = 420;
+const PAGE_SIZE_BACKUP_PREFIX = 'jmp-original-page-size:';
+const START_INDEX_BACKUP_PREFIX = 'jmp-original-start-index:';
+const BACKUP_SUFFIX = ':value';
+const LEGACY_PAGE_SIZE_CLEANED_KEY = 'jmp-smooth-legacy-page-size-cleaned';
+
+function isSmoothScrollingEnabled() {
+    // Client Settings > Smooth Library Scrolling. Missing settings (older
+    // configs) keep the feed on.
+    return window.jmpInfo?.settings?.main?.smoothScrolling !== false;
+}
 
 function logInfiniteScroll(message, data) {
     if (!INFINITE_SCROLL_LOG) {
@@ -1672,11 +1704,21 @@ function logInfiniteScroll(message, data) {
     }
 }
 
+function saveOriginalLocalValue(prefix, key, value) {
+    const backupKey = prefix + key + BACKUP_SUFFIX;
+    if (localStorage.getItem(backupKey) === null) {
+        localStorage.setItem(backupKey, value ?? '');
+    }
+}
+
 // The page size is a per-user value the client keeps in local storage, and each
 // library remembers the page it was left on — with the feed starting at the
 // first band, a remembered start index would open the list in the middle, so it
 // is put back to the first page. This runs before the client boots.
 function prepareLibraryView() {
+    if (!isSmoothScrollingEnabled()) {
+        return;
+    }
     try {
         const credentials = JSON.parse(localStorage.getItem('jellyfin_credentials') || 'null');
         const servers = Array.isArray(credentials?.Servers) ? credentials.Servers : [];
@@ -1687,9 +1729,11 @@ function prepareLibraryView() {
             }
         }
         for (const key of sizeKeys) {
-            if (Number(localStorage.getItem(key)) === LIBRARY_PAGE_LIMIT) {
+            const current = localStorage.getItem(key);
+            if (Number(current) === LIBRARY_PAGE_LIMIT) {
                 continue;
             }
+            saveOriginalLocalValue(PAGE_SIZE_BACKUP_PREFIX, key, current);
             localStorage.setItem(key, String(LIBRARY_PAGE_LIMIT));
             logInfiniteScroll('page-size', { key });
         }
@@ -1706,6 +1750,7 @@ function prepareLibraryView() {
                     !('StartIndex' in settings) || Number(settings.StartIndex) === 0) {
                     continue;
                 }
+                saveOriginalLocalValue(START_INDEX_BACKUP_PREFIX, key, String(settings.StartIndex));
                 settings.StartIndex = 0;
                 localStorage.setItem(key, JSON.stringify(settings));
             } catch {
@@ -1714,6 +1759,97 @@ function prepareLibraryView() {
         }
     } catch {
         // An unreadable cache only means the client's own defaults.
+    }
+}
+
+// Puts back the client's own page size and remembered page when smooth
+// scrolling is turned off, so the app returns to the library view the web
+// client had before the feed took it over.
+function restoreLibraryView() {
+    try {
+        const changedKeys = [];
+        const restoredKeys = new Set();
+        const restoreBackups = (prefix, apply) => {
+            const backups = [];
+            for (let index = 0; index < localStorage.length; index++) {
+                const key = localStorage.key(index);
+                if (key?.startsWith(prefix) && key.endsWith(BACKUP_SUFFIX)) {
+                    backups.push(key);
+                }
+            }
+            for (const backupKey of backups) {
+                const key = backupKey.slice(prefix.length, -BACKUP_SUFFIX.length);
+                const original = localStorage.getItem(backupKey);
+                if (apply(key, original)) {
+                    restoredKeys.add(key);
+                    changedKeys.push(key);
+                }
+                localStorage.removeItem(backupKey);
+            }
+        };
+
+        restoreBackups(PAGE_SIZE_BACKUP_PREFIX, (key, original) => {
+            if (original === null || original === '') {
+                if (localStorage.getItem(key) === null) {
+                    return false;
+                }
+                localStorage.removeItem(key);
+                return true;
+            }
+            if (localStorage.getItem(key) === original) {
+                return false;
+            }
+            localStorage.setItem(key, original);
+            return true;
+        });
+
+        restoreBackups(START_INDEX_BACKUP_PREFIX, (key, original) => {
+            const raw = localStorage.getItem(key);
+            if (!raw?.startsWith('{')) {
+                return false;
+            }
+            try {
+                const settings = JSON.parse(raw);
+                const startIndex = Number(original);
+                if (!settings || typeof settings !== 'object' || Array.isArray(settings) ||
+                    !Number.isFinite(startIndex) || startIndex < 0 ||
+                    Number(settings.StartIndex) === startIndex) {
+                    return false;
+                }
+                settings.StartIndex = startIndex;
+                localStorage.setItem(key, JSON.stringify(settings));
+                return true;
+            } catch {
+                return false;
+            }
+        });
+
+        // Smooth scrolling builds before this setting saved no original page
+        // size. Drop the 120-item override they left behind so the client's
+        // own page size applies again.
+        if (localStorage.getItem(LEGACY_PAGE_SIZE_CLEANED_KEY) === null) {
+            const sizeKeys = [];
+            for (let index = 0; index < localStorage.length; index++) {
+                const key = localStorage.key(index);
+                if (key === 'libraryPageSize' || key?.endsWith('-libraryPageSize')) {
+                    sizeKeys.push(key);
+                }
+            }
+            for (const key of sizeKeys) {
+                if (restoredKeys.has(key) || Number(localStorage.getItem(key)) !== LIBRARY_PAGE_LIMIT) {
+                    continue;
+                }
+                localStorage.removeItem(key);
+                changedKeys.push(key);
+            }
+            localStorage.setItem(LEGACY_PAGE_SIZE_CLEANED_KEY, '1');
+        }
+
+        for (const key of changedKeys) {
+            window.dispatchEvent(new StorageEvent('local-storage', { key }));
+        }
+    } catch {
+        // Restoring the client's view is best effort.
     }
 }
 
@@ -1771,7 +1907,11 @@ function watchLibraryItemsRequests() {
     window.XMLHttpRequest.prototype.open.__jmpWatched = true;
 }
 
-prepareLibraryView();
+if (isSmoothScrollingEnabled()) {
+    prepareLibraryView();
+} else {
+    restoreLibraryView();
+}
 watchLibraryItemsRequests();
 
 function getActiveLibraryPage() {
@@ -2003,7 +2143,41 @@ function feedCancelPrefetch(feed) {
     feed.prefetchHandle = 0;
 }
 
+function feedDispose() {
+    const feed = libraryFeed;
+    if (feed) {
+        feedCancelPrefetch(feed);
+        libraryFeed = null;
+    }
+    // The client keeps previously opened library pages in the document, hidden.
+    // They can still hold copies and spacers from a feed that is no longer the
+    // active one, so clean every library grid, not only the last feed.
+    const grids = new Set();
+    if (feed?.grid?.isConnected) {
+        grids.add(feed.grid);
+    }
+    for (const grid of document.querySelectorAll('.libraryPage .itemsContainer')) {
+        grids.add(grid);
+    }
+    for (const grid of grids) {
+        for (const stale of grid.querySelectorAll(`.${FEED_SPACER_CLASS}`)) {
+            stale.remove();
+        }
+        for (const card of getContainerCards(grid)) {
+            if (card.dataset.jmpFeed === 'true') {
+                card.remove();
+            }
+        }
+        for (const card of getContainerCards(grid)) {
+            delete card.dataset.jmpIndex;
+        }
+    }
+}
+
 function feedEnsure(readerIndex = null) {
+    if (!isSmoothScrollingEnabled()) {
+        return null;
+    }
     const page = getActiveLibraryPage();
     if (libraryFeed && feedIsCurrent(libraryFeed, page)) {
         return libraryFeed;
@@ -2029,8 +2203,10 @@ function feedEnsure(readerIndex = null) {
 
     const range = getActivePageRange(page);
     const cards = getContainerCards(grid);
-    if (!range?.total || !cards.length || range.total <= range.startIndex + cards.length) {
-        // Everything the library holds is on the grid already.
+    if (!range?.total || !cards.length || range.startIndex > 0 ||
+        range.total <= range.startIndex + cards.length) {
+        // Everything the library holds is on the grid already, or the client
+        // is on a later page, which the feed cannot stand in for.
         return null;
     }
 
@@ -2615,6 +2791,9 @@ function scheduleViewportCheck() {
 
 function handleViewportCheck() {
     viewportCheckFrame = 0;
+    if (!isSmoothScrollingEnabled()) {
+        return;
+    }
     // The hit test and the card scan are the expensive part, so the index is
     // taken once and shared by everything that needs it in this tick.
     const index = getVisibleLibraryIndex();
@@ -2642,6 +2821,9 @@ function readLibraryPosition(libraryId) {
 }
 
 function followLibraryPosition(index = null) {
+    if (!isSmoothScrollingEnabled()) {
+        return;
+    }
     const libraryId = getCurrentLibraryId();
     let justRestored = false;
     if (libraryId !== libraryPosition.id) {
@@ -2716,6 +2898,21 @@ class inputPlugin {
         this.attachedPlayer = null;
 
         initPagePicker();
+
+        // Turning smooth scrolling off should return the grid to the client's
+        // own paging right away, not only on the next start.
+        window.jmpInfo?.settingsUpdate?.push((section) => {
+            if (section !== 'main') {
+                return;
+            }
+            if (!isSmoothScrollingEnabled()) {
+                feedDispose();
+                restoreLibraryView();
+                ensurePagePickerTrigger();
+            } else {
+                scheduleViewportCheck();
+            }
+        });
 
         this.videoBackHandler = event => returnToMusicVideosLibrary(event, playbackManager);
         this.musicVideoReturnHandler = () => {

@@ -1,0 +1,45 @@
+Handover summary — Jellyfin Desktop library feed / smooth scrolling
+Project context
+Custom-fork Jellyfin Desktop app (Qt/QML + QtWebEngine + mpv) that loads the server-hosted jellyfin-web (~12.2.0) and injects custom JS plugins (native/inputPlugin.js, nativeshell.js, etc. via Qt resource :/web-client/extension/...). The smooth-scrolling / virtual-library-feed implementation lives entirely in native/inputPlugin.js.
+
+What this chat covered
+Reviewed the smooth-scrolling feed implementation (client's first band + cloned bands + top/bottom spacers + 50 ms scroll tick) and concluded the architecture is right; proposed structural improvements.
+Implemented the structural refactor + correctness fixes (commit d636345 "Make the library feed one window state machine"):
+One queued window state machine (feedRun), grow/jump read window inside the queue; jump awaiting in-flight band instead of falling to client paging; no client paging when a feed exists.
+Failed band requests no longer trim feed.total (null vs empty, 1.5 s retry + one scheduled retry).
+Band request params can't come from another library; ParentId forced.
+Stale clones removed before counting client cards.
+Clone cards drop inherited template artwork; card renderer is version-tolerant.
+Visible index computed once per tick; spacer math no longer re-measures grid.
+Idle prefetch of one band (FEED_PREFETCH_AHEAD).
+Playback index math fixes (clicked card's own data-jmp-index, not DOM position across spacers); next-video fetched by index when in an unmounted gap; feedDriven skips client paging on queue.
+Poster loading latency (commit df36f79, reverted in 6fb49e2):
+Diagnosed: 445 poster requests queued, only 25 finished, 0/205 visible cards loaded after 13 s; server cold-encodes ~0.7 s/image, HTTP/1.1 = 6 connections/host; images requested too small/2:3 crop.
+Implemented a visibility-gated, concurrency-6, nearest-first poster queue + DPR-correct maxWidth/maxHeight sizing + 24-image prefetch.
+User reported regression "ugly white boxing around cards"; I could not reproduce in screenshots and asked for a screenshot; user said "revert back". Reverted the whole poster commit (6fb49e2); all in-progress poster fixes were discarded. Current code has original loading="lazy" posters and old 2:3 fillHeight/fillWidth sizing.
+Two bugs found while investigating were therefore discarded with the revert (see below).
+Fixed feed runaway loading (commit fa8ee15 "Stop the feed pulling in every band between a jump and the reader"):
+After a jump to ~6,300 then scrolling to top, feedUpdate treated the spacer gap as "near the window" and prepended a band per tick (~6,700 cards mounted).
+Now only positions inside the client band or copied band count as mounted; spacer positions jump straight to their band; forward growth requires contiguity.
+Verified on 11,051-item library: 420–480 cards mounted instead of thousands; nav still works.
+Current repo state
+Branch: feature/actress-face-index with b063054 "Add Actresses face-browser overlay plugin" on top (not from this chat; came up in another session/work).
+Recent commits on master: fa8ee15 (feed runaway fix), 6fb49e2 (revert poster queue), df36f79 (poster queue, reverted), d636345 (feed state machine), 9fcaf71 (return to playing item), 46db80f (band storm fix).
+Untracked: JellyfinDesktop-2.1.0-pre1-arm64.dmg — do not commit.
+Last installed build: /Applications/Jellyfin Desktop.app built/signed from this working copy (before b063054), running normally.
+Environment / verification recipe
+Build: cmake --build build --target install; sign: codesign --force --deep -s - "build/output/Jellyfin Desktop.app/"; verify: codesign --verify --deep --strict; install: rm -rf "/Applications/Jellyfin Desktop.app" && ditto "build/output/..." "/Applications/Jellyfin Desktop.app".
+Verify embedded plugin: parse build/src/qrc_resources.cpp (qt_resource_data[], 4-byte big-endian comp length + raw length + zlib payload) and compare SHA-256 with native/inputPlugin.js.
+Live testing: launch /Applications/Jellyfin Desktop.app/Contents/MacOS/Jellyfin Desktop --remote-debugging-port=9339, use CDP Runtime.evaluate (Node global WebSocket works; no ws module needed). Note: launching the build copy from build/output caused the app's "move myself to Applications" path; launch /Applications copy instead. Background window defers scroll events — dispatch new Event('scroll') after window.scrollTo when testing via CDP. Page.captureScreenshot can time out ~30 s if a highlight-preview worker is busy; retry.
+Servers: home:8096 (libraries 577/584 items) and home:8097. home:8097 is intermittently down (earlier failures/logouts). Profile storage: ~/Library/Application Support/Jellyfin Desktop/profiles/f637dd8bf5bd4e4eaff04a4485b71a17/ (LevelDB jellyfin_credentials; don't delete or the user is logged out). Auto-logout timer in nativeshell.js (~15 min idle) revokes tokens during long CDP sessions.
+kill $(pgrep ...) is rejected by the tool — get numeric PID via pgrep -x "Jellyfin Desktop" then kill <PID>.
+Known open items / cautions
+White boxing regression was never reproduced or diagnosed; poster queue approach is reverted. Don't retry the same change without understanding the white-box cause (could be from removed CSS/background-clip interaction or img rendering; user declines more Q&A about it right now).
+Discarded bugs from the reverted poster work, still present in original poster code:
+removed clones in feedTrim/feedShowBand not cleaned from any image tracker (only relevant if poster queue is reintroduced),
+feedUpdate backward-growth guard was in the same revert target? — No: feedUpdate mount check fix is in fa8ee15 and retained.
+features/actress-face-index branch now has additional work (b063054) that may need integrating or testing separately.
+feat/feed-restore-and-timeouts branch exists at aa50871 with FEED_RESTORING_BODY_CLASS / request/reveal timeouts; not merged.
+playAllVideosFromLibrary / return-to-playing-item logic only tracks indices for Music Videos (isMusicVideosPage); other libraries still use generic queue-next without feed-aware index tracking.
+Poster loading remains slow on cold scroll (known limitation: 6 HTTP/1.1 connections + server encode ~0.7 s/image); no fix currently applied after revert.
+Never build a DMG unless the user asks; app must install like a normal drag-to-Applications app.
