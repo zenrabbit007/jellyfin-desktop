@@ -994,6 +994,8 @@ function ensurePagePickerTrigger() {
         page.dataset.jmpWatched = 'true';
         libraryPageObserver?.observe(page, { attributes: true, attributeFilter: ['class'] });
     }
+    refreshLibraryEntryState();
+    restoreLibraryNow();
 
     const chip = document.querySelector('.MuiToolbar-root.padded-left .MuiChip-root');
     const visibleRange = document.querySelector('.libraryPage') ? getVisiblePageRange() : null;
@@ -1063,6 +1065,9 @@ function initPagePicker() {
     document.addEventListener('viewshow', removePagePicker, true);
     window.addEventListener('hashchange', schedulePagePickerTriggerUpdate);
     document.addEventListener('viewshow', schedulePagePickerTriggerUpdate, true);
+    window.addEventListener('hashchange', flushLibraryViewSnapshot, true);
+    document.addEventListener('viewhide', flushLibraryViewSnapshot, true);
+    window.addEventListener('pagehide', flushLibraryViewSnapshot, true);
     window.addEventListener('scroll', handleWindowScroll, { passive: true });
     window.addEventListener('resize', scheduleViewportCheck);
 
@@ -1073,14 +1078,22 @@ function initPagePicker() {
         characterData: true
     });
     // The client renders a library page hidden and then shows it by changing the
-    // class, which the observer above does not see; without this the feed would
-    // wait for the reader to scroll before it noticed the grid.
-    libraryPageObserver = new MutationObserver(scheduleViewportCheck);
+    // class, which the observer above does not see.
+    libraryPageObserver = new MutationObserver(() => {
+        refreshLibraryEntryState();
+        restoreLibraryNow();
+        scheduleViewportCheck();
+    });
     ensurePagePickerTrigger();
 }
 
 function returnToMusicVideosLibrary(event, playbackManager) {
     if (!pendingMusicVideoReturn?.libraryRoute || window.location.hash.split('?')[0] !== '#/video') {
+        return;
+    }
+    // Opening a video and going straight back should behave like the official
+    // client: let its own back navigation restore the library as it was.
+    if (!pendingMusicVideoReturn.changedVideo) {
         return;
     }
 
@@ -1111,6 +1124,12 @@ function refreshMusicVideosLibraryOnReturn() {
     const routeParams = new URLSearchParams(route.split('?')[1] || '');
     if (!/(?:^|#\/)musicvideos(?:[?#]|$)/.test(route) ||
         routeParams.get('topParentId') !== pendingReturn.libraryId) {
+        return;
+    }
+
+    if (!pendingReturn.changedVideo) {
+        // Same video came back: leave the library view as the client restored it.
+        pendingMusicVideoReturn = null;
         return;
     }
 
@@ -1184,18 +1203,21 @@ function pinLibraryPosition(index) {
         return;
     }
     const libraryId = getCurrentLibraryId();
-    libraryPosition = { id: libraryId, restored: true, target: null, jumping: false };
+    const offset = libraryViewOffset(index);
+    libraryPosition = { id: libraryId, restored: true, target: null, offset, jumping: false };
+    lastLibraryViewSnapshot = { id: libraryId, index, offset };
     lastSavedPositionIndex = index;
     lastSavedPositionAt = Date.now();
-    try {
-        window.localStorage.setItem(LIBRARY_POSITION_PREFIX + libraryId, String(index));
-    } catch {
-        // Remembering the position is a convenience; never let it matter.
-    }
+    writeLibraryViewPosition(libraryId, index, offset);
+    revealLibraryGrid();
 }
 
 function advanceMusicVideosLibraryPageOnReturn(pendingReturn) {
     if (pendingReturn !== pendingMusicVideoReturn || pendingReturn.pageCheckScheduled) {
+        return;
+    }
+    if (!pendingReturn.changedVideo) {
+        pendingMusicVideoReturn = null;
         return;
     }
 
@@ -1229,6 +1251,8 @@ function advanceMusicVideosLibraryPageOnReturn(pendingReturn) {
                 visibleRange: visibleRange?.label || null
             });
             pendingMusicVideoReturn = null;
+            revealLibraryGrid();
+            scheduleViewportCheck();
             return;
         }
 
@@ -1307,7 +1331,8 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
                 startIndex: librarySettings.StartIndex,
                 pageChecks: 0,
                 pageCheckScheduled: false,
-                pageChangeRequested: false
+                pageChangeRequested: false,
+                changedVideo: true
             };
         } catch (error) {
             console.error('Input Plugin: Could not restore the next Music Videos page:', error);
@@ -1399,6 +1424,9 @@ function advanceMusicVideosPageOnPlayback(playbackManager, playerState) {
 }
 
 function playVideosFromLibrary(event, playbackManager) {
+    if (event.target?.closest?.('.libraryPage .card')) {
+        captureLibraryViewPosition();
+    }
     const actionElement = event.target?.closest?.('[data-action]');
     const action = actionElement?.getAttribute('data-action');
 
@@ -1614,7 +1642,8 @@ function playVideosFromLibrary(event, playbackManager) {
             startIndex: pageStartIndex,
             pageChecks: 0,
             pageCheckScheduled: false,
-            pageChangeRequested: false
+            pageChangeRequested: false,
+            changedVideo: false
         };
     }
 
@@ -2085,6 +2114,7 @@ function createLibraryFeed(page, grid, cards, range) {
     const feed = {
         page,
         grid,
+        libraryId: getCurrentLibraryId(),
         base,
         firstId: cards[0].dataset.id,
         total: Math.max(range.total, base + cards.length),
@@ -2179,6 +2209,12 @@ function feedEnsure(readerIndex = null) {
         return null;
     }
     const page = getActiveLibraryPage();
+    if (!page) {
+        // A non-library route does not own the library DOM. Keep the feed for a
+        // hidden library page so coming back does not rebuild it at the top.
+        feedCancelPrefetch(libraryFeed);
+        return null;
+    }
     if (libraryFeed && feedIsCurrent(libraryFeed, page)) {
         return libraryFeed;
     }
@@ -2250,16 +2286,76 @@ function feedRequestParams(feed, startIndex, limit) {
     return params;
 }
 
+// Bands fetched this session, so returning to a library can mount the band
+// around the remembered position before the browser paints.
+const feedItemCache = new Map();
+const FEED_ITEM_CACHE_LIMIT = 1600;
+
+function feedCacheKey(feed) {
+    const params = feedRequestParams(feed, 0, 0);
+    const parts = [];
+    for (const key of Object.keys(params).sort()) {
+        if (key === 'StartIndex' || key === 'Limit' || key === 'EnableTotalRecordCount') {
+            continue;
+        }
+        parts.push([key, params[key]]);
+    }
+    return `${feed.libraryId || getCurrentLibraryId() || ''}|${JSON.stringify(parts)}`;
+}
+
+function cacheFeedItems(cacheKey, startIndex, items) {
+    if (!cacheKey || !Array.isArray(items) || !items.length) {
+        return;
+    }
+    let cache = feedItemCache.get(cacheKey);
+    if (!cache) {
+        cache = new Map();
+        feedItemCache.set(cacheKey, cache);
+    }
+    items.forEach((item, offset) => {
+        const index = startIndex + offset;
+        cache.delete(index);
+        cache.set(index, item);
+    });
+    while (cache.size > FEED_ITEM_CACHE_LIMIT) {
+        cache.delete(cache.keys().next().value);
+    }
+}
+
+function cachedFeedItems(cacheKey, startIndex, limit) {
+    if (!cacheKey || limit <= 0) {
+        return null;
+    }
+    const cache = feedItemCache.get(cacheKey);
+    if (!cache) {
+        return null;
+    }
+    const items = [];
+    for (let index = startIndex; index < startIndex + limit; index++) {
+        const item = cache.get(index);
+        if (!item) {
+            return null;
+        }
+        items.push(item);
+    }
+    return items;
+}
+
 function feedFetchItems(feed, startIndex, limit) {
     const userId = window.ApiClient?.getCurrentUserId?.();
     if (!userId || limit <= 0) {
         return Promise.resolve(null);
     }
 
+    const cacheKey = feedCacheKey(feed);
     // Null means the request failed, which is not the same as the library
     // ending here: callers must not shorten the list for a failed band.
     return window.ApiClient.getItems(userId, feedRequestParams(feed, startIndex, limit))
-        .then(result => Array.isArray(result?.Items) ? result.Items : [])
+        .then(result => {
+            const items = Array.isArray(result?.Items) ? result.Items : [];
+            cacheFeedItems(cacheKey, startIndex, items);
+            return items;
+        })
         .catch(error => {
             logInfiniteScroll('band-failed', { startIndex, limit, error: String(error) });
             return null;
@@ -2503,7 +2599,8 @@ function feedShowBand(feed, index) {
 
     const run = feedRun(feed, async () => {
         const limit = Math.min(FEED_BAND_SIZE, feed.total - start);
-        const items = await feedFetchItems(feed, start, limit);
+        const cached = cachedFeedItems(feedCacheKey(feed), start, limit);
+        const items = cached || await feedFetchItems(feed, start, limit);
         if (libraryFeed !== feed) {
             return false;
         }
@@ -2565,32 +2662,32 @@ function feedTrim(feed) {
     logInfiniteScroll('trim', { dropped: drop, windowStart: feed.windowStart });
 }
 
-function feedScrollToCard(feed, index) {
+function feedScrollToCard(feed, index, viewOffset = 0) {
     const card = feedCardAt(feed, index);
     if (!card) {
         return false;
     }
 
     const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
-    const top = card.getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom);
+    const top = card.getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom) - viewOffset;
     window.scrollTo(0, Math.max(0, top));
     navAnchor = { index, until: Date.now() + 800 };
     scheduleViewportCheck();
     return true;
 }
 
-async function feedJumpTo(index) {
+async function feedJumpTo(index, scroll = true, viewOffset = 0) {
     const feed = feedEnsure(index);
     if (!feed) {
         return false;
     }
     if (feedCardAt(feed, index)) {
-        return feedScrollToCard(feed, index);
+        return scroll ? feedScrollToCard(feed, index, viewOffset) : true;
     }
     if (!(await feedShowBand(feed, index))) {
         return false;
     }
-    return feedScrollToCard(feed, index);
+    return scroll ? feedScrollToCard(feed, index, viewOffset) : true;
 }
 
 function feedUpdate(index = null) {
@@ -2728,7 +2825,7 @@ function getVisibleLibraryIndex() {
 
 // Moves to a position the grid already holds: a plain scroll, so it costs
 // nothing and leaves the list alone.
-function scrollToLibraryIndex(index) {
+function scrollToLibraryIndex(index, scroll = true, viewOffset = 0) {
     const page = getActiveLibraryPage();
     const container = page ? findCardsContainer(page) : null;
     const cards = getContainerCards(container);
@@ -2737,7 +2834,7 @@ function scrollToLibraryIndex(index) {
     }
 
     if (libraryFeed?.grid === container && libraryFeed.topSpacer?.isConnected) {
-        return feedScrollToCard(libraryFeed, index);
+        return scroll ? feedScrollToCard(libraryFeed, index, viewOffset) : Boolean(feedCardAt(libraryFeed, index));
     }
 
     const range = getActivePageRange(page);
@@ -2748,9 +2845,12 @@ function scrollToLibraryIndex(index) {
     if (offset < 0 || offset >= cards.length) {
         return false;
     }
+    if (!scroll) {
+        return true;
+    }
 
     const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
-    const top = cards[offset].getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom);
+    const top = cards[offset].getBoundingClientRect().top + window.scrollY - Math.max(0, headerBottom) - viewOffset;
     window.scrollTo(0, Math.max(0, top));
     scheduleViewportCheck();
     return true;
@@ -2794,6 +2894,8 @@ function handleViewportCheck() {
     if (!isSmoothScrollingEnabled()) {
         return;
     }
+    refreshLibraryEntryState();
+    restoreLibraryNow();
     // The hit test and the card scan are the expensive part, so the index is
     // taken once and shared by everything that needs it in this tick.
     const index = getVisibleLibraryIndex();
@@ -2808,23 +2910,233 @@ function handleViewportCheck() {
 // Where the reader was in each library, so coming back to one puts them back
 // where they left it.
 const LIBRARY_POSITION_PREFIX = 'jmp-library-position:';
-let libraryPosition = { id: null, restored: true, target: null, jumping: false };
+const LIBRARY_SCROLL_OFFSET_PREFIX = 'jmp-library-scroll-offset:';
+const RESTORE_REVEAL_TIMEOUT_MS = 4000;
+let libraryPosition = { id: null, restored: true, target: null, offset: 0, jumping: false };
 let lastSavedPositionAt = 0;
 let lastSavedPositionIndex = -1;
+let lastLibraryViewSnapshot = null;
+let activeLibraryPageRef = null;
+let restoreHiddenGrid = null;
+let restoreHideTimer = 0;
+let libraryRestoreInProgress = false;
 
 function readLibraryPosition(libraryId) {
     if (!libraryId) {
         return null;
     }
-    const value = Number(window.localStorage.getItem(LIBRARY_POSITION_PREFIX + libraryId));
-    return Number.isFinite(value) && value > 0 ? value : null;
+    const raw = window.localStorage.getItem(LIBRARY_POSITION_PREFIX + libraryId);
+    if (raw === null) {
+        return null;
+    }
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function followLibraryPosition(index = null) {
-    if (!isSmoothScrollingEnabled()) {
+function readLibraryScrollOffset(libraryId) {
+    if (!libraryId) {
+        return 0;
+    }
+    const value = Number(window.localStorage.getItem(LIBRARY_SCROLL_OFFSET_PREFIX + libraryId));
+    return Number.isFinite(value) ? value : 0;
+}
+
+function writeLibraryViewPosition(libraryId, index, offset) {
+    if (!libraryId || !Number.isInteger(index)) {
+        return;
+    }
+    try {
+        window.localStorage.setItem(LIBRARY_POSITION_PREFIX + libraryId, String(index));
+        window.localStorage.setItem(LIBRARY_SCROLL_OFFSET_PREFIX + libraryId, String(offset || 0));
+    } catch {
+        // Remembering the position is a convenience; never let it matter.
+    }
+}
+
+function findLibraryCardByIndex(index) {
+    const page = getActiveLibraryPage();
+    const container = page ? findCardsContainer(page) : null;
+    if (!container) {
+        return null;
+    }
+    const indexed = container.querySelector(`.card[data-jmp-index="${index}"]`);
+    if (indexed) {
+        return indexed;
+    }
+    const range = getActivePageRange(page);
+    if (!range) {
+        return null;
+    }
+    return getContainerCards(container)[index - range.startIndex] || null;
+}
+
+function libraryViewOffset(index) {
+    const card = findLibraryCardByIndex(index);
+    if (!card) {
+        return 0;
+    }
+    const headerBottom = findLibraryToolbar()?.getBoundingClientRect().bottom ?? 0;
+    return Math.round(card.getBoundingClientRect().top - Math.max(0, headerBottom));
+}
+
+function captureLibraryViewPosition() {
+    if (!isSmoothScrollingEnabled() || !getActiveLibraryPage()) {
         return;
     }
     const libraryId = getCurrentLibraryId();
+    if (!libraryId) {
+        return;
+    }
+    const index = getVisibleLibraryIndex();
+    if (index === null) {
+        return;
+    }
+    const offset = libraryViewOffset(index);
+    lastLibraryViewSnapshot = { id: libraryId, index, offset };
+    lastSavedPositionIndex = index;
+    lastSavedPositionAt = Date.now();
+    writeLibraryViewPosition(libraryId, index, offset);
+}
+
+function flushLibraryViewSnapshot() {
+    const snapshot = lastLibraryViewSnapshot;
+    if (snapshot) {
+        writeLibraryViewPosition(snapshot.id, snapshot.index, snapshot.offset);
+    }
+}
+
+function hideLibraryGridForRestore(page) {
+    const grid = page ? findCardsContainer(page) : null;
+    if (!grid) {
+        return;
+    }
+    if (restoreHiddenGrid?.grid === grid) {
+        return;
+    }
+    revealLibraryGrid();
+    restoreHiddenGrid = { grid, visibility: grid.style.visibility };
+    grid.style.visibility = 'hidden';
+    restoreHideTimer = window.setTimeout(() => {
+        revealLibraryGrid();
+        scheduleViewportCheck();
+    }, RESTORE_REVEAL_TIMEOUT_MS);
+}
+
+function revealLibraryGrid() {
+    window.clearTimeout(restoreHideTimer);
+    restoreHideTimer = 0;
+    if (!restoreHiddenGrid) {
+        return;
+    }
+    restoreHiddenGrid.grid.style.visibility = restoreHiddenGrid.visibility;
+    restoreHiddenGrid = null;
+}
+
+// Called when the active library page appears, disappears, or is replaced.
+// Entering a library page starts a fresh restore; leaving flushes the last view.
+function refreshLibraryEntryState() {
+    if (!isSmoothScrollingEnabled()) {
+        activeLibraryPageRef = null;
+        revealLibraryGrid();
+        return false;
+    }
+    const page = getActiveLibraryPage();
+    const libraryId = page ? getCurrentLibraryId() : null;
+    if (!page || !libraryId) {
+        if (activeLibraryPageRef) {
+            flushLibraryViewSnapshot();
+        }
+        activeLibraryPageRef = null;
+        revealLibraryGrid();
+        return false;
+    }
+    if (activeLibraryPageRef === page && libraryPosition.id === libraryId) {
+        return false;
+    }
+    activeLibraryPageRef = page;
+    const pending = pendingMusicVideoReturn?.libraryId === libraryId ? pendingMusicVideoReturn : null;
+    if (pending?.changedVideo) {
+        libraryPosition = {
+            id: libraryId,
+            restored: false,
+            target: null,
+            offset: 0,
+            since: Date.now(),
+            jumping: false
+        };
+        lastSavedPositionIndex = -1;
+        hideLibraryGridForRestore(page);
+        return true;
+    }
+    if (pending) {
+        pendingMusicVideoReturn = null;
+    }
+    const saved = readLibraryPosition(libraryId);
+    libraryPosition = {
+        id: libraryId,
+        restored: saved === null,
+        target: saved,
+        offset: readLibraryScrollOffset(libraryId),
+        since: Date.now(),
+        jumping: false
+    };
+    lastSavedPositionIndex = -1;
+    if (saved !== null) {
+        hideLibraryGridForRestore(page);
+    }
+    return saved !== null;
+}
+
+function restoreLibraryNow() {
+    if (!isSmoothScrollingEnabled() || libraryRestoreInProgress) {
+        return;
+    }
+    const page = getActiveLibraryPage();
+    const libraryId = page ? getCurrentLibraryId() : null;
+    if (!page || !libraryId) {
+        return;
+    }
+    if (pendingMusicVideoReturn?.libraryId === libraryId && pendingMusicVideoReturn.changedVideo) {
+        return;
+    }
+    if (!(libraryPosition.id === libraryId && !libraryPosition.restored &&
+        libraryPosition.target !== null)) {
+        revealLibraryGrid();
+        return;
+    }
+    if (libraryPosition.jumping) {
+        return;
+    }
+    const grid = findCardsContainer(page);
+    if (!getContainerCards(grid).length) {
+        return;
+    }
+    hideLibraryGridForRestore(page);
+    libraryRestoreInProgress = true;
+    try {
+        const index = getVisibleLibraryIndex();
+        feedUpdate(index);
+        followLibraryPosition(index);
+    } finally {
+        libraryRestoreInProgress = false;
+    }
+    if (libraryPosition.id === libraryId && libraryPosition.restored) {
+        revealLibraryGrid();
+    }
+}
+
+function followLibraryPosition(index = null) {
+    if (!isSmoothScrollingEnabled() || !getActiveLibraryPage()) {
+        return;
+    }
+    const libraryId = getCurrentLibraryId();
+    if (!libraryId) {
+        return;
+    }
+    if (pendingMusicVideoReturn?.libraryId === libraryId &&
+        pendingMusicVideoReturn.changedVideo) {
+        return;
+    }
     let justRestored = false;
     if (libraryId !== libraryPosition.id) {
         // A different library: put the reader back where they were in it.
@@ -2832,6 +3144,8 @@ function followLibraryPosition(index = null) {
             id: libraryId,
             restored: false,
             target: readLibraryPosition(libraryId),
+            offset: readLibraryScrollOffset(libraryId),
+            since: Date.now(),
             jumping: false
         };
         lastSavedPositionIndex = -1;
@@ -2840,6 +3154,7 @@ function followLibraryPosition(index = null) {
     if (!libraryPosition.restored) {
         if (libraryPosition.target === null) {
             libraryPosition.restored = true;
+            revealLibraryGrid();
         } else {
             const page = getActiveLibraryPage();
             const range = page ? getActivePageRange(page) : null;
@@ -2847,18 +3162,32 @@ function followLibraryPosition(index = null) {
             if (!range || !shown) {
                 return;
             }
-            const target = Math.min(libraryPosition.target, Math.max(0, range.total - 1));
-            if (scrollToLibraryIndex(target)) {
+            const feed = libraryFeed?.page === page && libraryFeed.topSpacer?.isConnected
+                ? libraryFeed
+                : null;
+            const knownTotal = feed ? feed.total : range.total;
+            if (!feed && libraryPosition.target >= knownTotal && knownTotal <= shown &&
+                Date.now() - (libraryPosition.since || 0) < 2500) {
+                // The client has only rendered its first page so far; its
+                // total is not known yet, so clamping here would jump to the
+                // wrong item.
+                return;
+            }
+            const target = Math.min(libraryPosition.target, Math.max(0, knownTotal - 1));
+            const viewOffset = libraryPosition.offset || 0;
+            if (scrollToLibraryIndex(target, true, viewOffset)) {
                 libraryPosition.restored = true;
                 justRestored = true;
+                revealLibraryGrid();
             } else if (!libraryPosition.jumping) {
                 // The position is in a band that is not on the grid.
                 libraryPosition.jumping = true;
-                feedJumpTo(target)
+                feedJumpTo(target, true, viewOffset)
                     .catch(() => false)
                     .then(reached => {
                         if (reached) {
                             libraryPosition.restored = true;
+                            revealLibraryGrid();
                         }
                     })
                     .finally(() => {
@@ -2869,22 +3198,23 @@ function followLibraryPosition(index = null) {
     }
 
     // `index` was measured before the restore scroll, so it must not be saved.
-    if (justRestored || !libraryPosition.restored || Date.now() - lastSavedPositionAt < 500) {
+    if (justRestored || !libraryPosition.restored) {
         return;
     }
     if (index === null) {
         index = getVisibleLibraryIndex();
     }
-    if (index === null || index === lastSavedPositionIndex) {
+    if (index === null) {
+        return;
+    }
+    const offset = libraryViewOffset(index);
+    lastLibraryViewSnapshot = { id: libraryPosition.id, index, offset };
+    if (Date.now() - lastSavedPositionAt < 500 || index === lastSavedPositionIndex) {
         return;
     }
     lastSavedPositionAt = Date.now();
     lastSavedPositionIndex = index;
-    try {
-        window.localStorage.setItem(LIBRARY_POSITION_PREFIX + libraryPosition.id, String(index));
-    } catch {
-        // Remembering the position is a convenience; never let it matter.
-    }
+    writeLibraryViewPosition(libraryPosition.id, index, offset);
 }
 
 class inputPlugin {
@@ -2916,6 +3246,14 @@ class inputPlugin {
 
         this.videoBackHandler = event => returnToMusicVideosLibrary(event, playbackManager);
         this.musicVideoReturnHandler = () => {
+            if (pendingMusicVideoReturn?.changedVideo) {
+                const route = window.location.hash;
+                const routeParams = new URLSearchParams(route.split('?')[1] || '');
+                if (/(?:^|#\/)musicvideos(?:[?#]|$)/.test(route) &&
+                    routeParams.get('topParentId') === pendingMusicVideoReturn.libraryId) {
+                    pendingMusicVideoReturn.returning = true;
+                }
+            }
             window.setTimeout(refreshMusicVideosLibraryOnReturn, 100);
         };
         window.addEventListener('hashchange', this.musicVideoReturnHandler);
